@@ -29,7 +29,7 @@
     "better-auth": "1.7.15",
     "cmdk": "1.1.1",
     "drizzle-orm": "0.45.4",
-    "next": "16.5.0",
+    "next": "16.4.6",
     "openpromoter": "workspace:*",
     "openpromoter-mcp": "workspace:*",
     "qrcode": "1.5.4",

@@ -42,3 +42,6 @@ docs/screenshots/*
 !.dev.vars.example
 .open-next/
 cloudflare-env.d.ts
+
+# production deploy config (account-specific ids and domain)
+apps/app/wrangler.production.jsonc

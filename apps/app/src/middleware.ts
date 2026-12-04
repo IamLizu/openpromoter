@@ -1,3 +1,5 @@
+// middleware.ts (edge runtime), not Next 16's proxy.ts: proxy always runs on Node, which OpenNext on Workers does not support yet
+
 import { type NextRequest, NextResponse } from "next/server";
 import { CLIENT_IP_HEADER, clientIp } from "./lib/client-ip";
 import { subdomainRoot, subdomainSlug } from "./lib/subdomain";
@@ -82,7 +84,7 @@ function forwarded(req: NextRequest): Headers {
 }
 
 /** Custom domains (partners.yourapp.com) and free subdomains (acme.openpromoter.com) → program page, portal and short links. */
-export async function proxy(req: NextRequest) {
+export async function middleware(req: NextRequest) {
   const request = { headers: forwarded(req) };
   const pass = () => NextResponse.next({ request });
   const host = req.headers.get("host") ?? "";

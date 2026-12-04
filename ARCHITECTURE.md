@@ -6,7 +6,7 @@
 |---|---|---|
 | Monorepo | pnpm 10 + Turborepo 2.11 | Standard for TS open source, cached builds |
 | Runtime | Cloudflare Workers via OpenNext (`@opennextjs/cloudflare`), `nodejs_compat` | One Worker serves dashboard, partner portal, REST API, tracking; its Cron Trigger runs the worker |
-| App | Next.js 16.5 (App Router, React 19.3), TypeScript 5.9 strict | |
+| App | Next.js 16.4 (App Router, React 19.3), TypeScript 5.9 strict | |
 | DB | Cloudflare D1 (SQLite) + Drizzle ORM 0.45 (`drizzle-orm/d1`) | Plain SQL migrations in `packages/db/migrations`, applied by `wrangler d1 migrations apply` |
 | Files | Cloudflare R2 (binding `FILES`, Standard storage class only) | Founder creatives; `server/storage.ts` |
 | Tests DB | `node:sqlite` behind the D1 API (`packages/db/src/sqlite-d1.ts`) | Unit/integration tests run the real migrations in-process and enforce D1's bind rules (no Date, ≤100 params) |

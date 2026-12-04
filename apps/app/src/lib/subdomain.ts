@@ -1,7 +1,7 @@
 /**
  * Free program subdomains: acme.openpromoter.com serves the program whose slug is "acme", for founders without
  * a custom domain. On only when PROGRAM_SUBDOMAINS names the parent domain (a wildcard DNS record must point
- * there first). No server imports: proxy.ts uses this too.
+ * there first). No server imports: middleware.ts uses this too.
  */
 
 /** Names a program can never take as its subdomain: our own hosts and the obvious impersonation bait. */

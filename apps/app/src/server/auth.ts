@@ -210,7 +210,7 @@ export const auth = betterAuth({
   },
   advanced: {
     database: { generateId: () => crypto.randomUUID() },
-    // proxy.ts resolves the client IP (lib/client-ip.ts) and overwrites this header on every request
+    // middleware.ts resolves the client IP (lib/client-ip.ts) and overwrites this header on every request
     ipAddress: { ipAddressHeaders: [CLIENT_IP_HEADER] },
   },
   hooks: {
