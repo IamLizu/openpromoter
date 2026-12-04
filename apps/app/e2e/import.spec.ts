@@ -122,7 +122,7 @@ test.describe
       await expect(again).toContainText("Imported 0");
       await expect(again).toContainText("this commission was already imported");
       const [sum] = sql<{ n: string }>(
-        `select coalesce(sum(amount),0)::text as n from commission c join partner p on p.id = c.partner_id where p.email = '${maya}'`,
+        `select cast(coalesce(sum(amount),0) as text) as n from commission c join partner p on p.id = c.partner_id where p.email = '${maya}'`,
       );
       expect(sum?.n).toBe("10900");
     });

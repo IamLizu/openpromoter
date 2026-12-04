@@ -1,7 +1,9 @@
 /**
- * Demo workspace for self-hosters and performance testing.
- *   pnpm db:seed            # creates the demo if it doesn't exist
- *   pnpm db:seed --reset    # deletes and recreates it
+ * Demo workspace for self-hosters and performance testing, written to the local D1 database (wrangler.jsonc,
+ * .wrangler/state). Apply the migrations first:
+ *   pnpm --filter @openpromoter/app db:migrate:local
+ *   pnpm --filter @openpromoter/app seed            # creates the demo if it doesn't exist
+ *   pnpm --filter @openpromoter/app seed --reset    # deletes and recreates it
  * Sign in: demo@openpromoter.test (founder) or leo@partners.example (partner), password openpromoter-demo
  */
 import {
@@ -10,6 +12,8 @@ import {
   billingCustomer,
   billingPrice,
   campaign,
+  click,
+  commission,
   contentAsset,
   fraudFlag,
   link,
@@ -17,8 +21,10 @@ import {
   message,
   partner,
   partnerGroup,
+  payout,
   program,
   promoCode,
+  referral,
   resource,
   user,
   workspace,
@@ -30,8 +36,9 @@ import { createId } from "../src/lib/id";
 
 export { DEMO };
 
+import { sha256 } from "../src/lib/crypto";
 import { templateKit } from "../src/server/ai/content";
-import { db } from "../src/server/db";
+import { bulkInsert, db, exec } from "../src/server/db";
 import { payableBalances } from "../src/server/ledger";
 import { createPayoutBatch } from "../src/server/payouts";
 import { defaultTerms } from "../src/server/setup";
@@ -360,8 +367,9 @@ export async function seed({
       });
     Object.assign(dp, { userId: demoPartnerUser });
   }
-  await d.insert(partner).values(partners);
-  await d.insert(link).values(
+  await bulkInsert(partner, partners);
+  await bulkInsert(
+    link,
     partners.map((p) => ({
       id: createId("lnk"),
       programId,
@@ -379,89 +387,207 @@ export async function seed({
         .map((p) => ({ id: createId("prm"), programId, partnerId: p.id, code: `${p.code.toUpperCase()}20` })),
     );
 
-  // Clicks, referrals and commissions are generated in SQL for speed. Partner weight follows a power law.
+  // Clicks, referrals, commissions and payouts are generated here and written with bulkInsert (one statement per
+  // 500 rows: D1 allows 100 bound parameters a statement and ~1000 statements per Worker invocation, and the
+  // public demo is rebuilt by the scheduled task inside the Worker). Partner weight follows a power law.
   const active = partners.filter((p, i) => p.status === "approved" && !(i > 28 && i < 32));
-  // temp tables live on one connection: one transaction keeps every step on it (the app's pool has many)
-  await d.transaction(async (tx) => {
-    await tx.execute(sql`drop table if exists seed_cdf; drop table if exists seed_partner`);
-    await tx.execute(sql`create temp table seed_partner (idx int, id text, w float) on commit drop`);
-    await tx.execute(
-      sql`insert into seed_partner values ${sql.join(
-        active.map((p, i) => sql`(${i}, ${p.id}, ${1 / (i + 1) ** 0.9})`),
-        sql`, `,
-      )}`,
-    );
-    await tx.execute(
-      sql`create temp table seed_cdf on commit drop as select id, sum(w) over (order by idx) / sum(w) over () as hi from seed_partner`,
-    );
-    const sources = ["youtube", "newsletter", "twitter", "blog", "linkedin", "reddit"];
-    await tx.execute(sql`
-      insert into click (id, program_id, partner_id, link_id, visitor_id, ip_hash, user_agent, referrer, landing_url, country, sub_id, utm, is_bot, created_at)
-      select 'clk_${sql.raw(tag)}' || g, ${programId}, p.id, null, 'vis_${sql.raw(tag)}' || g, md5('ip' || (g % 40000)), (array['Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) Mobile/15E148 Safari/604.1','Mozilla/5.0 (Macintosh; Intel Mac OS X 14_6) Safari/605.1','Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0','Mozilla/5.0 (Linux; Android 15; Pixel 9) Mobile Chrome/131.0','Mozilla/5.0 (iPad; CPU OS 18_1 like Mac OS X) Safari/604.1'])[1 + (g * 7) % 5],
-        'https://' || (array[${sql.raw(sources.map((s) => `'${s}.com'`).join(","))}])[1 + g % 6] || '/',
-        ${prog!.websiteUrl} || (array['/','/pricing','/features','/blog/privacy-first-analytics','/','/signup','/','/pricing'])[1 + (g * 5) % 8] || '?via=x',
-        (array['US','US','US','US','GB','GB','DE','DE','IN','IN','IN','CA','BR','FR','NL','AU','ES'])[1 + (g * 11) % 17],
-        (array[null,null,null,'yt-review','newsletter-oct','twitter-thread',null])[1 + g % 7],
-        case when g % 6 = 2 then jsonb_build_object('utm_source', 'newsletter') end, g % 97 = 0,
-        now() - (power(random(), 1.3) * interval '180 days')
-      from generate_series(1, ${clicks}) g
-      cross join lateral (select id from seed_cdf where hi >= ((g * 0.6180339887) - floor(g * 0.6180339887)) order by hi limit 1) p`);
-    // referrals: leads from clicks; ~70% of them convert
-    const leads = Math.round(conversions / 0.7);
-    await tx.execute(sql`
-      insert into referral (id, program_id, partner_id, click_id, visitor_id, email, external_customer_id, via, status, mrr, revenue, paid_invoices, converted_at, canceled_at, created_at)
-      select 'ref_${sql.raw(tag)}' || c.n, ${programId}, c.partner_id, c.id, c.visitor_id, 'customer' || c.n || '@example.com',
-        case when c.n <= ${conversions} then 'cus_${sql.raw(tag)}' || c.n end, 'link',
-        (case when c.n > ${conversions} then 'lead' when c.n % 9 = 0 then 'canceled' when c.n % 31 = 0 then 'refunded' when c.n % 13 = 0 then 'trialing' else 'active' end)::text,
-        case when c.n <= ${conversions} and c.n % 9 <> 0 and c.n % 31 <> 0 then (array[1900,4900,4083])[1 + c.n % 3] else 0 end, 0, 0,
-        case when c.n <= ${conversions} then c.created_at + interval '2 days' end,
-        case when c.n <= ${conversions} and c.n % 9 = 0 then c.created_at + interval '40 days' end,
-        c.created_at + interval '1 hour'
-      from (select *, row_number() over (order by random()) n from click where program_id = ${programId} and is_bot = false and created_at < now() - interval '3 days') c
-      where c.n <= ${leads}`);
+  const DAY = 86_400_000;
+  const weights = active.map((_, i) => 1 / (i + 1) ** 0.9);
+  const wsum = weights.reduce((a, b) => a + b, 0);
+  const cdf: number[] = [];
+  for (const w of weights) cdf.push(((cdf.at(-1) ?? 0) * wsum + w) / wsum);
+  const pickPartner = (g: number) => {
+    const frac = g * 0.6180339887 - Math.floor(g * 0.6180339887);
+    const i = cdf.findIndex((hi) => hi >= frac);
+    return active[i < 0 ? active.length - 1 : i]!;
+  };
+  const UAS = [
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) Mobile/15E148 Safari/604.1",
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_6) Safari/605.1",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0",
+    "Mozilla/5.0 (Linux; Android 15; Pixel 9) Mobile Chrome/131.0",
+    "Mozilla/5.0 (iPad; CPU OS 18_1 like Mac OS X) Safari/604.1",
+  ];
+  const SOURCES = ["youtube", "newsletter", "twitter", "blog", "linkedin", "reddit"];
+  const PATHS = [
+    "/",
+    "/pricing",
+    "/features",
+    "/blog/privacy-first-analytics",
+    "/",
+    "/signup",
+    "/",
+    "/pricing",
+  ];
+  const COUNTRIES = [
+    "US",
+    "US",
+    "US",
+    "US",
+    "GB",
+    "GB",
+    "DE",
+    "DE",
+    "IN",
+    "IN",
+    "IN",
+    "CA",
+    "BR",
+    "FR",
+    "NL",
+    "AU",
+    "ES",
+  ];
+  const SUBS = [null, null, null, "yt-review", "newsletter-oct", "twitter-thread", null];
+  const clickRows: (typeof click.$inferInsert)[] = [];
+  for (let g = 1; g <= clicks; g++) {
+    clickRows.push({
+      id: `clk_${tag}${g}`,
+      programId,
+      partnerId: pickPartner(g).id,
+      linkId: null,
+      visitorId: `vis_${tag}${g}`,
+      ipHash: sha256(`ip${g % 40000}`).slice(0, 32),
+      userAgent: UAS[(g * 7) % 5]!,
+      referrer: `https://${SOURCES[g % 6]}.com/`,
+      landingUrl: `${prog!.websiteUrl}${PATHS[(g * 5) % 8]}?via=x`,
+      country: COUNTRIES[(g * 11) % 17]!,
+      subId: SUBS[g % 7] ?? null,
+      utm: g % 6 === 2 ? { utm_source: "newsletter" } : null,
+      isBot: g % 97 === 0,
+      createdAt: new Date(now - Math.random() ** 1.3 * 180 * DAY),
+    });
+  }
+  await bulkInsert(click, clickRows);
+
+  // referrals: leads from human clicks older than 3 days, in random order; the first `conversions` convert
+  const leads = Math.round(conversions / 0.7);
+  const pool = clickRows.filter((c) => !c.isBot && (c.createdAt as Date).getTime() < now - 3 * DAY);
+  for (let i = pool.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [pool[i], pool[j]] = [pool[j]!, pool[i]!];
+  }
+  const groupRate = new Map(groups.map((g) => [g.id, g.commissionValue]));
+  const partnerById = new Map(partners.map((p) => [p.id, p]));
+  const referralRows: (typeof referral.$inferInsert)[] = [];
+  const commissionRows: (typeof commission.$inferInsert)[] = [];
+  const addMonths = (d: Date, m: number) => {
+    const x = new Date(d);
+    x.setUTCMonth(x.getUTCMonth() + m);
+    return x;
+  };
+  for (const [k, c] of pool.slice(0, leads).entries()) {
+    const n = k + 1;
+    const created = (c.createdAt as Date).getTime();
+    const converted = n <= conversions;
+    const status = !converted
+      ? "lead"
+      : n % 9 === 0
+        ? "canceled"
+        : n % 31 === 0
+          ? "refunded"
+          : n % 13 === 0
+            ? "trialing"
+            : "active";
+    const r = {
+      id: `ref_${tag}${n}`,
+      programId,
+      partnerId: c.partnerId,
+      clickId: c.id,
+      visitorId: c.visitorId,
+      email: `customer${n}@example.com`,
+      externalCustomerId: converted ? `cus_${tag}${n}` : null,
+      via: "link" as const,
+      status: status as "active",
+      mrr: converted && n % 9 !== 0 && n % 31 !== 0 ? [1900, 4900, 4083][n % 3]! : 0,
+      revenue: 0,
+      paidInvoices: 0,
+      convertedAt: converted ? new Date(created + 2 * DAY) : null,
+      canceledAt: converted && n % 9 === 0 ? new Date(created + 40 * DAY) : null,
+      createdAt: new Date(created + 3_600_000),
+    };
+    referralRows.push(r);
     // one commission per paid month since conversion (cap 12), 30% (35/40% for higher tiers)
-    await tx.execute(sql`
-      insert into commission (id, program_id, workspace_id, partner_id, referral_id, kind, source_key, sale_amount, amount, currency, status, hold_until, external_charge_id, description, created_at, updated_at)
-      select 'com_${sql.raw(tag)}' || r.id || '_' || m, ${programId}, ${wsId}, r.partner_id, r.id, 'sale', 'stripe:in_${sql.raw(tag)}_' || r.id || '_' || m,
-        p.price, round(p.price * coalesce(g.commission_value, 3000) / 10000.0), 'usd',
-        case when r.status = 'refunded' and m = 0 then 'reversed' when r.converted_at + (m || ' months')::interval > now() - interval '30 days' then 'pending' else 'approved' end,
-        r.converted_at + (m || ' months')::interval + interval '30 days', 'ch_${sql.raw(tag)}_' || r.id || '_' || m,
-        (array['Starter','Pro','Pro (annual)'])[1 + (substring(r.id from 9)::int % 3)] || ' · ' || coalesce(g.commission_value, 3000) / 100 || '% of the payment',
-        r.converted_at + (m || ' months')::interval, now()
-      from referral r
-      join partner pt on pt.id = r.partner_id
-      left join partner_group g on g.id = pt.group_id
-      cross join lateral (select (array[1900,4900,49000])[1 + (substring(r.id from 9)::int % 3)] as price) p
-      cross join lateral generate_series(0, least(11, floor(extract(epoch from (coalesce(r.canceled_at, now()) - r.converted_at)) / 2592000)::int)) m
-      where r.program_id = ${programId} and r.converted_at is not null and r.status <> 'trialing'
-        and (p.price <> 49000 or m = 0)
-        and r.converted_at + (m || ' months')::interval <= now()`);
-    await tx.execute(sql`
-      update referral r set revenue = s.rev, paid_invoices = s.n
-      from (select referral_id, sum(sale_amount)::int rev, count(*)::int n from commission where program_id = ${programId} and status <> 'reversed' group by referral_id) s
-      where s.referral_id = r.id`);
-    // two-tier: the recruiter's 10% override on each recruit's sale commission
-    await tx.execute(sql`
-      insert into commission (id, program_id, workspace_id, partner_id, referral_id, kind, parent_id, source_key, sale_amount, amount, currency, status, hold_until, external_charge_id, description, created_at, updated_at)
-      select 'com_ovr' || substring(c.id from 4), c.program_id, c.workspace_id, sub.recruited_by, c.referral_id, 'override', c.id, 'override:' || c.id,
-        0, round(c.amount * 0.1), c.currency, c.status, c.hold_until, c.external_charge_id, '10% of ' || sub.name || '''s commission', c.created_at, now()
-      from commission c join partner sub on sub.id = c.partner_id
-      where c.program_id = ${programId} and c.kind = 'sale' and sub.recruited_by is not null`);
-    // pay out everything approved before 60 days ago, one payout per partner
-    await tx.execute(sql`
-      with owed as (
-        select partner_id, sum(amount)::int total from commission where program_id = ${programId} and status = 'approved' and created_at < now() - interval '60 days' group by partner_id
-      ), ins as (
-        insert into payout (id, program_id, workspace_id, partner_id, amount, currency, method, status, approved_by, approved_at, paid_at, invoice_number, external_id, created_at)
-        select 'pay_${sql.raw(tag)}_' || o.partner_id, ${programId}, ${wsId}, o.partner_id, o.total, 'usd', coalesce(p.payout_method, 'manual'), 'paid', ${userId}, now() - interval '20 days', now() - interval '20 days',
-          'OP-' || lpad((row_number() over ())::text, 5, '0'), 'seed_ref_' || row_number() over (), now() - interval '21 days'
-        from owed o join partner p on p.id = o.partner_id
-        returning partner_id, id
-      )
-      update commission c set status = 'paid', payout_id = ins.id from ins
-      where c.partner_id = ins.partner_id and c.program_id = ${programId} and c.status = 'approved' and c.created_at < now() - interval '60 days'`);
-    await tx.execute(sql`drop table if exists seed_cdf; drop table if exists seed_partner`);
-  });
+    if (!r.convertedAt || status === "trialing") continue;
+    const price = [1900, 4900, 49000][n % 3]!;
+    const rate = groupRate.get(partnerById.get(r.partnerId)!.groupId) ?? 3000;
+    const until = r.canceledAt?.getTime() ?? now;
+    const months = Math.min(11, Math.floor((until - r.convertedAt.getTime()) / 2_592_000_000));
+    for (let m = 0; m <= months; m++) {
+      if (price === 49000 && m > 0) break;
+      const paidAt = addMonths(r.convertedAt, m);
+      if (paidAt.getTime() > now) break;
+      const reversed = status === "refunded" && m === 0;
+      commissionRows.push({
+        id: `com_${tag}${r.id}_${m}`,
+        programId,
+        workspaceId: wsId,
+        partnerId: r.partnerId,
+        referralId: r.id,
+        kind: "sale",
+        sourceKey: `stripe:in_${tag}_${r.id}_${m}`,
+        saleAmount: price,
+        amount: Math.round((price * rate) / 10000),
+        currency: "usd",
+        status: reversed ? "reversed" : paidAt.getTime() > now - 30 * DAY ? "pending" : "approved",
+        holdUntil: new Date(paidAt.getTime() + 30 * DAY),
+        externalChargeId: `ch_${tag}_${r.id}_${m}`,
+        description: `${["Starter", "Pro", "Pro (annual)"][n % 3]} · ${Math.trunc(rate / 100)}% of the payment`,
+        createdAt: paidAt,
+        updatedAt: new Date(now),
+      });
+      if (!reversed) {
+        r.revenue += price;
+        r.paidInvoices += 1;
+      }
+    }
+  }
+  await bulkInsert(referral, referralRows);
+  // two-tier: the recruiter's 10% override on each recruit's sale commission
+  for (const c of [...commissionRows]) {
+    const sub = partnerById.get(c.partnerId as string)!;
+    const recruiter = (sub as { recruitedBy?: string }).recruitedBy;
+    if (!recruiter) continue;
+    commissionRows.push({
+      ...c,
+      id: `com_ovr${(c.id as string).slice(3)}`,
+      partnerId: recruiter,
+      kind: "override",
+      parentId: c.id as string,
+      sourceKey: `override:${c.id}`,
+      saleAmount: 0,
+      amount: Math.round((c.amount as number) * 0.1),
+      description: `10% of ${sub.name}'s commission`,
+    });
+  }
+  // pay out everything approved before 60 days ago, one payout per partner
+  const owedOld = new Map<string, number>();
+  for (const c of commissionRows)
+    if (c.status === "approved" && (c.createdAt as Date).getTime() < now - 60 * DAY)
+      owedOld.set(c.partnerId as string, (owedOld.get(c.partnerId as string) ?? 0) + (c.amount as number));
+  const payoutRows = [...owedOld].map(([partnerId, total], i) => ({
+    id: `pay_${tag}_${partnerId}`,
+    programId,
+    workspaceId: wsId,
+    partnerId,
+    amount: total,
+    currency: "usd",
+    method: partnerById.get(partnerId)!.payoutMethod ?? ("manual" as const),
+    status: "paid" as const,
+    approvedBy: userId,
+    approvedAt: new Date(now - 20 * DAY),
+    paidAt: new Date(now - 20 * DAY),
+    invoiceNumber: `OP-${String(i + 1).padStart(5, "0")}`,
+    externalId: `seed_ref_${i + 1}`,
+    createdAt: new Date(now - 21 * DAY),
+  }));
+  await bulkInsert(payout, payoutRows);
+  for (const c of commissionRows)
+    if (c.status === "approved" && (c.createdAt as Date).getTime() < now - 60 * DAY) {
+      c.status = "paid";
+      c.payoutId = `pay_${tag}_${c.partnerId}`;
+    }
+  await bulkInsert(commission, commissionRows);
 
   // a held self-referral and a brand-bidding partner for the fraud screen
   const risky = partners[33]!;
@@ -495,7 +621,7 @@ export async function seed({
       detail: "14 clicks came from paid search ads.",
     },
   ]);
-  await d.execute(
+  await exec(
     sql`update commission set status = 'held', held_reason = 'Auto-held: risk score 82' where partner_id = ${risky.id} and status in ('pending','approved')`,
   );
 
@@ -531,7 +657,8 @@ export async function seed({
       endsAt: new Date(now + 18 * 86_400_000),
     },
   ]);
-  await d.insert(contentAsset).values(
+  await bulkInsert(
+    contentAsset,
     templateKit(prog!, {
       name: prog!.name,
       description: prog!.brand.description ?? null,
@@ -556,13 +683,16 @@ export async function seed({
       description: "SVG logos and product screenshots",
     },
   ]);
-  await d.insert(message).values([
+  await bulkInsert(message, [
     {
       id: createId("msg"),
       programId,
       partnerId: null,
+      fromPartner: false,
       subject: "New: 2x commissions on annual plans",
       body: "Double commissions for annual plans this month. It's live now.",
+      readAt: null,
+      createdAt: new Date(now - 5 * 86_400_000),
     },
     ...DEMO_THREADS.flatMap((t, ti) =>
       t.lines.map((l, li) => ({
@@ -576,7 +706,8 @@ export async function seed({
       })),
     ),
   ]);
-  await d.insert(billingCustomer).values(
+  await bulkInsert(
+    billingCustomer,
     Array.from({ length: 30 }, (_, i) => ({
       id: createId("bcu"),
       workspaceId: wsId,
@@ -639,29 +770,4 @@ export async function seed({
     `Seeded demo program ${programId}: ${partners.length} partners, ${clicks} clicks, ${conversions} conversions. ${publicDemo ? "Public demo: open /demo" : reviewer ? `Reviewer sign-in: ${founderEmail}` : `Sign in as ${DEMO.email} / ${DEMO.password}`}`,
   );
   return programId;
-}
-
-if (/seed\.[tj]s$/.test(process.argv[1] ?? "")) {
-  // pnpm seed --reviewer <email> <slug>, with the password in REVIEWER_PASSWORD (never on the command line)
-  const at = process.argv.indexOf("--reviewer");
-  const reviewer =
-    at > 0
-      ? {
-          email: process.argv[at + 1]!,
-          slug: process.argv[at + 2]!,
-          password: process.env.REVIEWER_PASSWORD ?? "",
-        }
-      : undefined;
-  if (reviewer && (!reviewer.email || !reviewer.slug || reviewer.password.length < 12))
-    throw new Error("--reviewer <email> <slug> needs REVIEWER_PASSWORD (12+ characters)");
-  seed({
-    reset: process.argv.includes("--reset"),
-    reviewer,
-    ...(reviewer ? { clicks: 4000, conversions: 300 } : {}),
-  })
-    .then(() => process.exit(0))
-    .catch((e) => {
-      console.error(e);
-      process.exit(1);
-    });
 }

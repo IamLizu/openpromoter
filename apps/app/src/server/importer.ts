@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import type { D1Database } from "@cloudflare/workers-types";
 import {
   commission,
   link,
@@ -10,21 +11,22 @@ import {
   type ReferralStatus,
   referral,
 } from "@openpromoter/db";
-import { and, eq, inArray, like, sql } from "drizzle-orm";
+import { and, eq, getTableColumns, getTableName, is, like, SQL, sql } from "drizzle-orm";
+import type { SQLiteColumn, SQLiteTable } from "drizzle-orm/sqlite-core";
 import { createCode, createId, slugify } from "@/lib/id";
 import { toMinor } from "@/lib/money";
 import { type Actor, audit } from "./audit";
-import { db, type Tx } from "./db";
+import { db, inList } from "./db";
 
 /** Rows one file may hold. More is refused up front so a big file never half-imports. */
 export const MAX_IMPORT_ROWS = 5000;
-/** Rows per insert statement, well under Postgres's 65,535 parameter limit. */
+/** Rows per insert statement. Each statement binds the whole chunk as one JSON parameter (D1 allows 100). */
 const CHUNK = 500;
 /** Skipped rows listed back to the founder; the rest are only counted. */
 const MAX_NOTES = 50;
 /** Characters kept per cell. No real email, code or amount is longer; it also bounds every regex below. */
 const MAX_CELL = 1000;
-/** The largest amount a commission row can hold (Postgres integer), in minor units. */
+/** The largest amount a commission row holds, in minor units (the 32-bit bound the API also uses). */
 const MAX_MINOR = 2_147_483_647;
 
 /**
@@ -274,17 +276,50 @@ async function partnerIndex(programId: string) {
   };
 }
 
-async function insertChunks<T>(tx: Tx, rows: T[], write: (tx: Tx, chunk: T[]) => Promise<unknown>) {
-  for (let i = 0; i < rows.length; i += CHUNK) await write(tx, rows.slice(i, i + CHUNK));
+/**
+ * `INSERT [OR IGNORE] INTO table (...) SELECT ... FROM json_each(?) [RETURNING ...]` for one chunk: a single
+ * bound parameter however many rows, so a 5,000-row file is a handful of statements.
+ */
+function jsonInsert<T extends SQLiteTable>(
+  table: T,
+  rows: T["$inferInsert"][],
+  opts: { ignore?: boolean; returning?: string } = {},
+) {
+  const cols = (Object.entries(getTableColumns(table)) as [string, SQLiteColumn][]).filter(([key]) =>
+    rows.some((r) => (r as Record<string, unknown>)[key] !== undefined),
+  );
+  const data = rows.map((r) =>
+    cols.map(([key, col]) => {
+      let v = (r as Record<string, unknown>)[key];
+      // a column some rows leave out still gets its default (the only SQL default in the schema is "now")
+      if (v === undefined)
+        v = col.defaultFn ? col.defaultFn() : is(col.default, SQL) ? new Date() : (col.default ?? null);
+      if (v === undefined || v === null) return null;
+      const d = col.mapToDriverValue(v);
+      return typeof d === "boolean" ? (d ? 1 : 0) : d;
+    }),
+  );
+  const q = (s: string) => `"${s.replace(/"/g, '""')}"`;
+  const text =
+    `insert ${opts.ignore ? "or ignore " : ""}into ${q(getTableName(table))} (${cols.map(([, c]) => q(c.name)).join(", ")}) ` +
+    `select ${cols.map((_, j) => `json_extract(value, '$[${j}]')`).join(", ")} from json_each(?) where true` +
+    (opts.returning ? ` returning ${q(opts.returning)}` : "");
+  // the D1 statement itself, so several can go in one atomic batch
+  return d1().prepare(text).bind(JSON.stringify(data));
 }
 
-const chunked = <T>(list: T[]) =>
-  Array.from({ length: Math.ceil(list.length / CHUNK) }, (_, i) => list.slice(i * CHUNK, (i + 1) * CHUNK));
+/** The D1 binding under Drizzle, for prepared statements and atomic batches of them. */
+const d1 = () => (db() as unknown as { $client: D1Database }).$client;
+
+const chunks = <T>(rows: T[]) =>
+  Array.from({ length: Math.ceil(rows.length / CHUNK) }, (_, i) => rows.slice(i * CHUNK, (i + 1) * CHUNK));
+
+const chunked = chunks;
 
 /**
  * Partners from the old tool. Codes stay exactly as exported so links already shared keep attributing
  * (op.js reads ?via=, ?fpr=, ?ref=, ?gspk= and ?aff=). A code another partner owns is never renamed: the row is
- * left out and listed. The whole file goes in one transaction.
+ * left out and listed. The whole file goes in one D1 batch (all or nothing).
  */
 export async function importPartners(programId: string, csv: string, actor: Actor): Promise<ImportResult> {
   const prog = await loadProgram(programId);
@@ -393,11 +428,13 @@ export async function importPartners(programId: string, csv: string, actor: Acto
       }
     }
   }
-  await db().transaction(async (tx) => {
-    await insertChunks(tx, partners, (t, c) => t.insert(partner).values(c));
-    await insertChunks(tx, links, (t, c) => t.insert(link).values(c));
-    await insertChunks(tx, promos, (t, c) => t.insert(promoCode).values(c));
-  });
+  // one D1 batch: the whole file goes in, or none of it does
+  const statements = [
+    ...chunks(partners).map((c) => jsonInsert(partner, c)),
+    ...chunks(links).map((c) => jsonInsert(link, c)),
+    ...chunks(promos).map((c) => jsonInsert(promoCode, c)),
+  ];
+  if (statements.length) await d1().batch(statements);
   tally.created = partners.length;
   await audit(
     prog.workspaceId,
@@ -417,11 +454,10 @@ const REFERRAL_ALIASES: Record<string, string[]> = {
   partnerEmail: ["partner_email", "affiliate_email", "promoter_email"],
   partnerId: ["partner_id", "affiliate_id", "promoter_id"],
   partnerCode: CODE_ALIASES.filter((c) => c !== "code"),
-  // Stripe or Paddle ids first: PartnerStack files carry both provider_key (Stripe) and its own customer_key
+  // Stripe ids first: PartnerStack files carry both provider_key (Stripe) and its own customer_key
   customerId: [
     "stripe_customer_id",
     "provider_key",
-    "paddle_customer_id",
     "billing_customer_id",
     "customer_id",
     "uid",
@@ -466,7 +502,7 @@ export async function importReferrals(programId: string, csv: string, actor: Act
       .select({ id: referral.externalCustomerId, programId: referral.programId })
       .from(referral)
       .innerJoin(program, eq(program.id, referral.programId))
-      .where(and(eq(program.workspaceId, prog.workspaceId), inArray(referral.externalCustomerId, part)));
+      .where(and(eq(program.workspaceId, prog.workspaceId), inList(referral.externalCustomerId, part)));
     for (const f of found) if (f.id) owners.set(f.id, f.programId);
   }
   // no billing id to make it unique, so the email is the key: a second run must not add it twice
@@ -476,7 +512,7 @@ export async function importReferrals(programId: string, csv: string, actor: Act
     const found = await db()
       .select({ email: referral.email })
       .from(referral)
-      .where(and(eq(referral.programId, programId), inArray(sql`lower(${referral.email})`, part)));
+      .where(and(eq(referral.programId, programId), inList(sql`lower(${referral.email})`, part)));
     for (const f of found) if (f.email) seenEmails.add(f.email.toLowerCase());
   }
 
@@ -542,14 +578,12 @@ export async function importReferrals(programId: string, csv: string, actor: Act
       canceledAt: status === "canceled" ? new Date() : null,
     });
   }
-  await db().transaction(async (tx) => {
-    // the unique (program, customer) index still guards a race with a webhook arriving mid-import
-    await insertChunks(tx, rows, async (t, c) => {
-      const got = await t.insert(referral).values(c).onConflictDoNothing().returning({ id: referral.id });
-      tally.created += got.length;
-      tally.skipped += c.length - got.length;
-    });
-  });
+  // the unique (program, customer) index still guards a race with a webhook arriving mid-import
+  for (const c of chunks(rows)) {
+    const { results: got } = await jsonInsert(referral, c, { ignore: true, returning: "id" }).all();
+    tally.created += got.length;
+    tally.skipped += c.length - got.length;
+  }
   await audit(
     prog.workspaceId,
     actor,
@@ -780,16 +814,13 @@ export async function importBalances(
     }
   }
   const partners = new Set<string>();
-  await db().transaction(async (tx) => {
-    await insertChunks(tx, rows, async (t, c) => {
-      const got = await t
-        .insert(commission)
-        .values(c)
-        .onConflictDoNothing()
-        .returning({ partnerId: commission.partnerId });
-      for (const g of got) partners.add(g.partnerId);
-    });
-  });
+  // idempotent on source_key: a file imported twice (or a retry after a failure) adds nothing new
+  for (const c of chunks(rows)) {
+    const { results: got } = await jsonInsert(commission, c, { ignore: true, returning: "partner_id" }).all<{
+      partner_id: string;
+    }>();
+    for (const g of got) partners.add(g.partner_id);
+  }
   tally.created = partners.size;
   await audit(
     prog.workspaceId,

@@ -124,7 +124,7 @@ export async function adminWorkspaces(only?: string) {
       .select({
         ws: commission.workspaceId,
         currency: program.currency,
-        n: sql<number>`coalesce(sum(${baseSale}),0)::float8`,
+        n: sql<number>`coalesce(sum(${baseSale}),0)`,
       })
       .from(commission)
       .innerJoin(program, eq(program.id, commission.programId))
@@ -138,7 +138,7 @@ export async function adminWorkspaces(only?: string) {
       .where(and(eq(commission.test, false), ne(commission.amount, 0), one(commission.workspaceId)))
       .groupBy(commission.workspaceId),
     db()
-      .select({ ws: program.workspaceId, n: sql<number>`coalesce(sum(${clickDaily.clicks}),0)::int` })
+      .select({ ws: program.workspaceId, n: sql<number>`coalesce(sum(${clickDaily.clicks}),0)` })
       .from(clickDaily)
       .innerJoin(program, eq(program.id, clickDaily.programId))
       .where(and(gte(clickDaily.day, day30), one(program.workspaceId)))
@@ -327,8 +327,8 @@ export async function adminWorkspace(id: string) {
       source: partner.source,
       country: partner.country,
       joined: partner.createdAt,
-      revenue: sql<number>`coalesce((select sum(${baseSale}) from ${commission} where ${money} and ${commission.kind} = 'sale'),0)::bigint`,
-      earned: sql<number>`coalesce((select sum(${baseAmount}) from ${commission} where ${money}),0)::bigint`,
+      revenue: sql<number>`coalesce((select sum(${baseSale}) from ${commission} where ${money} and ${commission.kind} = 'sale'),0)`,
+      earned: sql<number>`coalesce((select sum(${baseAmount}) from ${commission} where ${money}),0)`,
     })
     .from(partner)
     .where(eq(partner.workspaceId, id))

@@ -4,7 +4,6 @@ import { hmacHex } from "@/lib/crypto";
 import { createId } from "@/lib/id";
 import { formatMoney } from "@/lib/money";
 import { db } from "./db";
-import { isHosted } from "./env";
 import { enqueue } from "./jobs";
 import { safeFetch } from "./safe-fetch";
 
@@ -22,9 +21,6 @@ export const EVENT_TYPES = [
   "autopilot.action",
 ] as const;
 export type EventType = (typeof EVENT_TYPES)[number];
-
-/** Self-hosters who post to their own private network opt in with ALLOW_PRIVATE_WEBHOOKS=true (never on Cloud). */
-export const privateWebhooksAllowed = () => !isHosted() && process.env.ALLOW_PRIVATE_WEBHOOKS === "true";
 
 /** Fan out an event to every subscribed endpoint; delivery runs in the job queue with retries. */
 export async function emitEvent(workspaceId: string, event: string, data: Record<string, unknown>) {
@@ -44,7 +40,7 @@ export async function emitEvent(workspaceId: string, event: string, data: Record
       and(
         eq(webhookEndpoint.workspaceId, workspaceId),
         eq(webhookEndpoint.enabled, true),
-        sql`(${event} = any(${webhookEndpoint.events}) or '*' = any(${webhookEndpoint.events}))`,
+        sql`exists (select 1 from json_each(${webhookEndpoint.events}) where value in (${event}, '*'))`,
       ),
     );
   for (const ep of endpoints) {
@@ -110,27 +106,16 @@ export async function deliver(deliveryId: string) {
   let status = 0;
   let error: string | null = null;
   try {
-    if (!privateWebhooksAllowed()) {
-      // tenants' URLs are untrusted (anyone may sign up), so the address is checked at connect time (no DNS rebinding)
-      const res = await safeFetch(ep.url, {
-        method: "POST",
-        headers,
-        body,
-        timeoutMs: 10_000,
-        maxBytes: 64_000,
-        maxRedirects: 0,
-      });
-      status = res.status;
-    } else {
-      const res = await fetch(ep.url, {
-        method: "POST",
-        headers,
-        body,
-        signal: AbortSignal.timeout(10_000),
-        redirect: "manual",
-      });
-      status = res.status;
-    }
+    // tenants' URLs are untrusted (anyone may sign up): every delivery re-checks the address, no redirects
+    const res = await safeFetch(ep.url, {
+      method: "POST",
+      headers,
+      body,
+      timeoutMs: 10_000,
+      maxBytes: 64_000,
+      maxRedirects: 0,
+    });
+    status = res.status;
     if (status < 200 || status >= 300) error = `HTTP ${status}`;
   } catch (err) {
     error = err instanceof Error ? err.message : String(err);

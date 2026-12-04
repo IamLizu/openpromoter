@@ -3,8 +3,6 @@ import { and, eq } from "drizzle-orm";
 import { beforeEach, describe, expect, it } from "vitest";
 import { createId } from "@/lib/id";
 import { overview, topPartners } from "@/server/analytics";
-import { normalizeLemonSqueezy } from "@/server/billing/lemonsqueezy";
-import { normalizePaddle } from "@/server/billing/paddle";
 import type { BillingEvent, ParsedWebhook } from "@/server/billing/types";
 import { monthlyUsage } from "@/server/billing-plans";
 import { evaluateTiers } from "@/server/campaigns";
@@ -124,60 +122,11 @@ describe("exchange rates", () => {
     ).toBe(1750);
   });
 
-  it("prefers the provider's own merchant-currency figure", () => {
-    const ev = { amount: 10000, currency: "eur", base: { currency: "usd", amount: 11800 } };
-    expect(saleRate(ev, "usd", TABLE)).toBeCloseTo(1.18); // provider's rate, not ECB's 1.25
-    expect(saleRate({ ...ev, base: null }, "usd", TABLE)).toBeCloseTo(1.25);
-    // settled in USD, program in GBP: provider figure, then USD→GBP from ECB (0.8 / 1.25)
-    expect(saleRate(ev, "gbp", TABLE)).toBeCloseTo(1.18 * 0.64);
+  it("rates a sale into the program's currency from ECB", () => {
+    expect(saleRate({ amount: 10000, currency: "eur" }, "usd", TABLE)).toBeCloseTo(1.25);
+    expect(saleRate({ amount: 10000, currency: "eur" }, "gbp", TABLE)).toBeCloseTo(0.8);
     expect(saleRate({ amount: 500, currency: "usd" }, "usd", null)).toBe(1);
-  });
-
-  it("Paddle and Lemon Squeezy pass the sale in the merchant's currency", () => {
-    const paddle = normalizePaddle({
-      event_type: "transaction.completed",
-      data: {
-        id: "txn_1",
-        customer_id: "ctm_1",
-        currency_code: "EUR",
-        billed_at: "2026-11-09T10:00:00Z",
-        details: {
-          totals: { subtotal: "10000", discount: "1000" },
-          payout_totals: { subtotal: "11800", currency_code: "USD" },
-        },
-        items: [{ price: { id: "pri_1", billing_cycle: { interval: "month", frequency: 1 } } }],
-      },
-    }).events[0] as Extract<BillingEvent, { type: "payment" }>;
-    expect(paddle.amount).toBe(9000);
-    expect(paddle.base).toEqual({ currency: "usd", amount: 10620 }); // 9000 × 11800 / 10000
-
-    const ls = normalizeLemonSqueezy({
-      meta: { event_name: "order_created" },
-      data: {
-        id: 7,
-        attributes: {
-          status: "paid",
-          customer_id: 3,
-          currency: "GBP",
-          subtotal: 2000,
-          discount_total: 0,
-          subtotal_usd: 2500,
-        },
-      },
-    }).events[0] as Extract<BillingEvent, { type: "payment" }>;
-    expect(ls.base).toEqual({ currency: "usd", amount: 2500 });
-
-    // no payout totals yet (or a USD-only store): no figure, ECB covers it
-    const plain = normalizePaddle({
-      event_type: "transaction.completed",
-      data: {
-        id: "txn_2",
-        customer_id: "ctm_1",
-        currency_code: "EUR",
-        details: { totals: { subtotal: "5000" } },
-      },
-    }).events[0] as Extract<BillingEvent, { type: "payment" }>;
-    expect(plain.base).toBeNull();
+    expect(saleRate({ amount: 500, currency: "eur" }, "usd", null)).toBeNull();
   });
 
   it("books a euro sale for a dollar program at the ECB rate, in revenue and reports", async () => {
@@ -195,18 +144,6 @@ describe("exchange rates", () => {
     expect(o.mrr).toBe(12500);
     const [top] = await topPartners(s.program.id, allTime);
     expect(Number(top?.revenue)).toBe(12500);
-  });
-
-  it("uses the provider's figure over ECB when the payload has one", async () => {
-    const s = await referred({ currency: "usd" });
-    await ingest(
-      s.ws.id,
-      "paddle",
-      evt([pay(s.customerId, { amount: 10000, currency: "eur", base: { currency: "usd", amount: 11800 } })]),
-    );
-    const [c] = await sales(s.partner.id);
-    expect(c!.fxRate).toBeCloseTo(1.18);
-    expect((await overview(s.program.id, allTime)).revenue).toBe(11800);
   });
 
   it("a partial refund and the recruiter's override carry the sale's rate", async () => {
@@ -333,12 +270,12 @@ describe("exchange rates", () => {
     expect(await net(s.partner.id)).toEqual({ amount: 2500, sale: 6250 });
     expect((await overview(s.program.id, allTime)).revenue).toBe(6250);
 
-    // Paddle-style: each refund is only its own amount and nothing says what was charged
+    // incremental refunds: each refund is only its own amount and nothing says what was charged
     const t = await referred(fixed);
     const tch = `ch_fix_${t.customerId}`;
     await ingest(
       t.ws.id,
-      "paddle",
+      "api",
       evt([pay(t.customerId, { amount: 10000, currency: "eur", chargeIds: [tch] })]),
     );
     for (const [key, amt] of [
@@ -347,7 +284,7 @@ describe("exchange rates", () => {
     ] as const)
       await ingest(
         t.ws.id,
-        "paddle",
+        "api",
         evt([
           { type: "refund", chargeId: tch, refundKey: key, refunded: amt, charged: 0, incremental: true },
         ]),

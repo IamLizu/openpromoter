@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import { expect, type Page, test } from "@playwright/test";
-import postgres from "postgres";
 import Stripe from "stripe";
+import { db } from "./d1";
 import { newFounder } from "./full-settings.helpers";
 
 /**
@@ -17,7 +17,6 @@ test.skip(process.env.HOSTED_MODE !== "true" || !SECRET || !key, "needs Cloud mo
 test.describe.configure({ mode: "serial" });
 
 const stripe = new Stripe(key ?? "sk_test_x");
-const db = postgres(process.env.DATABASE_URL ?? env.match(/^DATABASE_URL=(.*)$/m)![1]!, { max: 1 });
 test.afterAll(() => db.end());
 
 const id = Date.now().toString(36);

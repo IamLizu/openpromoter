@@ -16,7 +16,7 @@ import { hashIp } from "@/lib/crypto";
 import { createCode, createId, slugify } from "@/lib/id";
 import { planById } from "@/lib/plans";
 import { type Actor, audit } from "./audit";
-import { db } from "./db";
+import { db, inList } from "./db";
 import { DEMO_READ_ONLY, DEMO_SLUG, demoOn } from "./demo";
 import { sendNotice } from "./email";
 import { isHosted } from "./env";
@@ -122,7 +122,8 @@ export async function assertFounderVerified(founder: { id: string; email: string
 }
 
 /** Founder-sent welcome emails: an invite, an API-created partner or approving an imported one. */
-const WELCOME = sql`${auditLog.data}->>'welcome' = 'true'`;
+// SQLite's ->> gives JSON true as 1
+const WELCOME = sql`${auditLog.data}->>'welcome' in (1, 'true')`;
 
 /**
  * Cloud only. A Free workspace sends at most FREE_INVITES_PER_DAY welcome emails a day to addresses the founder
@@ -136,7 +137,7 @@ async function assertInviteLimit(workspaceId: string, adding = 1) {
     .from(workspace)
     .where(eq(workspace.id, workspaceId));
   const [row] = await db()
-    .select({ n: sql<number>`count(*)::int` })
+    .select({ n: sql<number>`count(*)` })
     .from(auditLog)
     .where(
       and(
@@ -315,7 +316,7 @@ export async function setPartnerStatus(
               .where(
                 and(
                   eq(partner.programId, programId),
-                  inArray(partner.id, ids),
+                  inList(partner.id, ids),
                   inArray(partner.source, ["invite", "api", "import"]),
                 ),
               )
@@ -339,11 +340,7 @@ export async function setPartnerStatus(
               .select({ id: partner.id })
               .from(partner)
               .where(
-                and(
-                  eq(partner.programId, programId),
-                  inArray(partner.id, ids),
-                  eq(partner.status, "pending"),
-                ),
+                and(eq(partner.programId, programId), inList(partner.id, ids), eq(partner.status, "pending")),
               )
           ).map((r) => r.id),
         )
@@ -351,7 +348,7 @@ export async function setPartnerStatus(
   const rows = await db()
     .update(partner)
     .set({ status, ...(status === "approved" ? { approvedAt: new Date() } : {}) })
-    .where(and(eq(partner.programId, programId), inArray(partner.id, ids)))
+    .where(and(eq(partner.programId, programId), inList(partner.id, ids)))
     .returning();
   if (status === "banned") {
     const held = await db()
@@ -360,7 +357,7 @@ export async function setPartnerStatus(
       .where(
         and(
           eq(commission.programId, programId),
-          inArray(commission.partnerId, ids),
+          inList(commission.partnerId, ids),
           inArray(commission.status, ["pending", "approved"]),
           // a commission locked to a payout being sent can't change; refunds claw it back instead
           isNull(commission.payoutId),
@@ -526,8 +523,8 @@ export async function sendMessage(
 export async function partnerStats(partnerId: string) {
   const [row] = await db()
     .select({
-      earned: sql<number>`coalesce(sum(${commission.amount}) filter (where ${commission.status} in ('approved','paid','pending')),0)::int`,
-      paid: sql<number>`coalesce(sum(${commission.amount}) filter (where ${commission.status} = 'paid'),0)::int`,
+      earned: sql<number>`coalesce(sum(${commission.amount}) filter (where ${commission.status} in ('approved','paid','pending')),0)`,
+      paid: sql<number>`coalesce(sum(${commission.amount}) filter (where ${commission.status} = 'paid'),0)`,
     })
     .from(commission)
     .where(eq(commission.partnerId, partnerId));

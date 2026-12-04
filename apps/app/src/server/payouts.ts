@@ -1,12 +1,12 @@
 import { billingConnection, commission, partner, payout, program } from "@openpromoter/db";
-import { and, eq, inArray, sql } from "drizzle-orm";
+import { and, eq, isNotNull, isNull, lt, sql } from "drizzle-orm";
 import { decrypt, sha256 } from "@/lib/crypto";
 import { createId } from "@/lib/id";
 import { toMajor } from "@/lib/money";
 import { nec1099Threshold } from "@/lib/tax";
 import { type Actor, audit } from "./audit";
 import { stripeClient } from "./billing/stripe";
-import { db } from "./db";
+import { bulkInsert, db, inList, withLock } from "./db";
 import { enqueue } from "./jobs";
 import { payableBalances, unpaidApproved } from "./ledger";
 
@@ -26,31 +26,30 @@ export async function createPayoutBatch(
   partnerIds?: string[],
 ): Promise<Payout[]> {
   // one batch at a time per program: two clicks or an API call racing the scheduler can't double the queue
-  const { prog, created } = await db().transaction(async (tx) => {
-    await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${programId}))`);
-    const [prog] = await tx.select().from(program).where(eq(program.id, programId));
-    if (!prog) throw new PayoutError("Program not found");
-    const owed = (await payableBalances(programId, tx)).filter(
-      (b) => !partnerIds || partnerIds.includes(b.partnerId),
-    );
-    if (owed.length === 0) return { prog, created: [] as Payout[] };
-    const partners = await tx
-      .select()
-      .from(partner)
-      .where(
-        inArray(
-          partner.id,
-          owed.map((o) => o.partnerId),
-        ),
+  // (D1 has no advisory locks: a short lease row in kv stands in)
+  const locked = await withLock(`payouts:${programId}`, 60_000, () =>
+    db().transaction(async (tx) => {
+      const [prog] = await tx.select().from(program).where(eq(program.id, programId));
+      if (!prog) throw new PayoutError("Program not found");
+      const owed = (await payableBalances(programId, tx)).filter(
+        (b) => !partnerIds || partnerIds.includes(b.partnerId),
       );
-    const byId = new Map(partners.map((p) => [p.id, p]));
-    const created: Payout[] = [];
-    for (const b of owed) {
-      const p = byId.get(b.partnerId);
-      if (!p || p.status === "banned") continue;
-      const [row] = await tx
-        .insert(payout)
-        .values({
+      if (owed.length === 0) return { prog, created: [] as Payout[] };
+      const partners = await tx
+        .select()
+        .from(partner)
+        .where(
+          inList(
+            partner.id,
+            owed.map((o) => o.partnerId),
+          ),
+        );
+      const byId = new Map(partners.map((p) => [p.id, p]));
+      const rows: (typeof payout.$inferInsert)[] = [];
+      for (const b of owed) {
+        const p = byId.get(b.partnerId);
+        if (!p || p.status === "banned") continue;
+        rows.push({
           id: createId("pay"),
           programId,
           workspaceId: prog.workspaceId,
@@ -62,12 +61,27 @@ export async function createPayoutBatch(
           method: b.test ? "manual" : (p.payoutMethod ?? "manual"),
           status: "awaiting_approval",
           requestedBy: `${actor.type}:${actor.id ?? "system"}`,
-        })
-        .returning();
-      if (row) created.push(row);
-    }
-    return { prog, created };
-  });
+        });
+      }
+      // a few statements however many partners are owed (D1 caps the queries one request may run)
+      await bulkInsert(payout, rows);
+      const created = rows.length
+        ? await tx
+            .select()
+            .from(payout)
+            .where(
+              inList(
+                payout.id,
+                rows.map((r) => r.id),
+              ),
+            )
+        : [];
+      return { prog, created };
+    }),
+  );
+  if (!locked)
+    throw new PayoutError("Another payout batch for this program is being created. Try again in a minute.");
+  const { prog, created } = locked;
   if (created.length)
     await audit(prog.workspaceId, actor, "payout.batch_created", undefined, {
       count: created.length,
@@ -89,46 +103,61 @@ export async function approvePayouts(
     .select()
     .from(payout)
     .where(
-      and(eq(payout.programId, programId), inArray(payout.id, ids), eq(payout.status, "awaiting_approval")),
+      and(eq(payout.programId, programId), inList(payout.id, ids), eq(payout.status, "awaiting_approval")),
     );
   const results: { id: string; status: string; error?: string }[] = [];
   for (const po of rows) {
     const locked = await db().transaction(async (tx) => {
+      // the claim: only one approval of this payout gets past here
       const claimed = await tx
         .update(payout)
         .set({ status: "processing", approvedBy: actor.id, approvedAt: new Date() })
         .where(and(eq(payout.id, po.id), eq(payout.status, "awaiting_approval")))
         .returning();
       if (!claimed[0]) return null;
-      const lines = await tx
-        .update(commission)
-        .set({ payoutId: po.id, updatedAt: new Date() })
-        .where(unpaidApproved(programId, po.partnerId, po.currency, po.test))
-        .returning({ amount: commission.amount });
-      const total = lines.reduce((a, l) => a + l.amount, 0);
-      if (total <= 0) {
-        await tx.update(commission).set({ payoutId: null }).where(eq(commission.payoutId, po.id));
+      try {
+        const lines = await tx
+          .update(commission)
+          .set({ payoutId: po.id, updatedAt: new Date() })
+          .where(unpaidApproved(programId, po.partnerId, po.currency, po.test))
+          .returning({ amount: commission.amount });
+        const total = lines.reduce((a, l) => a + l.amount, 0);
+        if (total <= 0) {
+          await tx.update(commission).set({ payoutId: null }).where(eq(commission.payoutId, po.id));
+          await tx
+            .update(payout)
+            .set({ status: "canceled", failureReason: "Nothing left to pay" })
+            .where(eq(payout.id, po.id));
+          return null;
+        }
+        // without two-factor the caller passes a limit; amounts can grow between batch and approval
+        if (opts.limit !== undefined && spent + total > opts.limit)
+          throw new PayoutError("2FA_CODE_REQUIRED");
+        spent += total;
+        // one atomic UPDATE ... RETURNING makes the number unique across concurrent approvals
+        const [seq] = await tx
+          .update(program)
+          .set({ payoutSeq: sql`${program.payoutSeq} + 1` })
+          .where(eq(program.id, programId))
+          .returning({ n: program.payoutSeq });
+        const [updated] = await tx
+          .update(payout)
+          .set({ amount: total, invoiceNumber: `OP-${String(seq?.n ?? 1).padStart(5, "0")}` })
+          .where(eq(payout.id, po.id))
+          .returning();
+        return updated!;
+      } catch (err) {
+        // no transaction to roll back on D1: undo the claim by hand so a failed approval changes nothing
+        await tx
+          .update(commission)
+          .set({ payoutId: null, updatedAt: new Date() })
+          .where(eq(commission.payoutId, po.id));
         await tx
           .update(payout)
-          .set({ status: "canceled", failureReason: "Nothing left to pay" })
-          .where(eq(payout.id, po.id));
-        return null;
+          .set({ status: "awaiting_approval", approvedBy: null, approvedAt: null })
+          .where(and(eq(payout.id, po.id), eq(payout.status, "processing")));
+        throw err;
       }
-      // without two-factor the caller passes a limit; amounts can grow between batch and approval
-      if (opts.limit !== undefined && spent + total > opts.limit) throw new PayoutError("2FA_CODE_REQUIRED");
-      spent += total;
-      // a row lock on the program makes the number unique and gap-free across concurrent approvals
-      const [seq] = await tx
-        .update(program)
-        .set({ payoutSeq: sql`${program.payoutSeq} + 1` })
-        .where(eq(program.id, programId))
-        .returning({ n: program.payoutSeq });
-      const [updated] = await tx
-        .update(payout)
-        .set({ amount: total, invoiceNumber: `OP-${String(seq?.n ?? 1).padStart(5, "0")}` })
-        .where(eq(payout.id, po.id))
-        .returning();
-      return updated!;
     });
     if (!locked) {
       results.push({ id: po.id, status: "canceled" });
@@ -154,6 +183,7 @@ export async function markPaid(programId: string, id: string, actor: Actor, refe
     .from(payout)
     .where(and(eq(payout.id, id), eq(payout.programId, programId)));
   if (po?.status !== "processing") throw new PayoutError("Payout is not processing");
+  if (!po.invoiceNumber) throw new PayoutError("This payout's approval did not finish; approve it again");
   await settle(po, reference ?? "manual");
   await audit(po.workspaceId, actor, "payout.mark_paid", { type: "payout", id }, { reference });
 }
@@ -173,7 +203,8 @@ async function settle(po: Payout, externalId: string) {
     const [won] = await tx
       .update(payout)
       .set({ status: "paid", paidAt: new Date(), externalId, failureReason: null })
-      .where(and(eq(payout.id, po.id), eq(payout.status, "processing")))
+      // a payout without an invoice number is a half-finished approval (see approvePayouts): never settle it
+      .where(and(eq(payout.id, po.id), eq(payout.status, "processing"), isNotNull(payout.invoiceNumber)))
       .returning({ id: payout.id });
     if (!won) return; // settled or failed by another run
     await tx
@@ -232,14 +263,14 @@ async function assertTaxReady(po: Payout, p: Partner) {
   if (!us || p.taxIdEnc || po.currency.toLowerCase() !== "usd") return;
   const year = new Date().getUTCFullYear();
   const [row] = await db()
-    .select({ n: sql<number>`coalesce(sum(${payout.amount}),0)::int` })
+    .select({ n: sql<number>`coalesce(sum(${payout.amount}),0)` })
     .from(payout)
     .where(
       and(
         eq(payout.partnerId, p.id),
         eq(payout.status, "paid"),
         eq(payout.currency, "usd"),
-        sql`${payout.paidAt} >= ${new Date(Date.UTC(year, 0, 1)).toISOString()}::timestamptz`,
+        sql`${payout.paidAt} >= ${Date.UTC(year, 0, 1)}`,
       ),
     );
   if ((row?.n ?? 0) + po.amount >= nec1099Threshold(year)) {
@@ -257,6 +288,8 @@ async function assertTaxReady(po: Payout, p: Partner) {
 type Sent = { ref: string; done: boolean; note?: string };
 
 async function sendPayout(po: Payout): Promise<{ id: string; status: string; error?: string }> {
+  // only a payout whose approval finished (commissions locked, amount and invoice number set) is ever sent
+  if (!po.invoiceNumber) return { id: po.id, status: "processing", error: "Approval did not finish" };
   const [p] = await db().select().from(partner).where(eq(partner.id, po.partnerId));
   try {
     if (!p) throw new PayoutError("Partner not found");
@@ -546,16 +579,49 @@ async function reconcile(po: Payout): Promise<string> {
   return st || "pending";
 }
 
+/**
+ * D1 has no transactions, so approvePayouts claims a payout, locks its commissions and only then sets its amount
+ * and invoice number, in separate statements. If the Worker stops in between, the payout stays "processing" with
+ * no invoice number. Nothing sends or settles such a payout; after 10 minutes this puts it back to
+ * awaiting_approval and frees its commissions, so it can be approved again and is never paid twice.
+ */
+async function releaseUnfinishedApprovals(now: Date) {
+  const stuck = await db()
+    .select({ id: payout.id })
+    .from(payout)
+    .where(
+      and(
+        eq(payout.status, "processing"),
+        isNull(payout.invoiceNumber),
+        lt(payout.approvedAt, new Date(now.getTime() - 10 * 60_000)),
+      ),
+    )
+    .limit(200);
+  for (const { id } of stuck)
+    await db().batch([
+      db()
+        .update(commission)
+        .set({ payoutId: null, updatedAt: new Date() })
+        .where(and(eq(commission.payoutId, id), eq(commission.status, "approved"))),
+      db()
+        .update(payout)
+        .set({ status: "awaiting_approval", approvedBy: null, approvedAt: null })
+        .where(and(eq(payout.id, id), eq(payout.status, "processing"), isNull(payout.invoiceNumber))),
+    ]);
+}
+
 /** Scheduled: settle or fail payouts the providers have answered for. Manual payouts wait for a person. */
 export async function reconcilePayouts(now = new Date()) {
+  await releaseUnfinishedApprovals(now);
   const rows = await db()
     .select()
     .from(payout)
     .where(
       and(
         eq(payout.status, "processing"),
+        isNotNull(payout.invoiceNumber),
         sql`${payout.method} <> 'manual'`,
-        sql`${payout.approvedAt} < ${new Date(now.getTime() - 2 * 60_000).toISOString()}::timestamptz`,
+        sql`${payout.approvedAt} < ${now.getTime() - 2 * 60_000}`,
       ),
     )
     .limit(200);

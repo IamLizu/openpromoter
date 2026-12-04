@@ -1,32 +1,37 @@
-# OpenPromoter architecture
+# OpenPromoter architecture (Cloudflare-native, Stripe-only fork)
 
 ## Stack (versions confirmed on npm, 2026-11-03)
 
 | Layer | Choice | Why |
 |---|---|---|
 | Monorepo | pnpm 10 + Turborepo 2.11 | Standard for TS open source, cached builds |
-| App | Next.js 16.4 (App Router, React 19.3), TypeScript 5.9 strict | One deployable for dashboard, partner portal, REST API, tracking and worker |
-| DB | PostgreSQL 16 + Drizzle ORM 0.45 (`postgres` driver) | SQL-first, typed, plain migrations in `packages/db/drizzle` |
-| Tests DB | PGlite 0.4 (in-process Postgres) | Unit/integration tests run the real migrations with no Docker |
+| Runtime | Cloudflare Workers via OpenNext (`@opennextjs/cloudflare`), `nodejs_compat` | One Worker serves dashboard, partner portal, REST API, tracking; its Cron Trigger runs the worker |
+| App | Next.js 16.5 (App Router, React 19.3), TypeScript 5.9 strict | |
+| DB | Cloudflare D1 (SQLite) + Drizzle ORM 0.45 (`drizzle-orm/d1`) | Plain SQL migrations in `packages/db/migrations`, applied by `wrangler d1 migrations apply` |
+| Files | Cloudflare R2 (binding `FILES`, Standard storage class only) | Founder creatives; `server/storage.ts` |
+| Tests DB | `node:sqlite` behind the D1 API (`packages/db/src/sqlite-d1.ts`) | Unit/integration tests run the real migrations in-process and enforce D1's bind rules (no Date, ≤100 params) |
 | Auth | Better Auth 1.7 (email + password, 2FA/TOTP plugin) | Self-hostable, owns its tables in our DB |
 | UI | Tailwind CSS 4.3 + Radix (via `radix-ui`) + own shadcn-style kit in `packages/ui`, lucide icons, Recharts 3, cmdk, sonner | Colour and type tokens live in `packages/ui/src/styles.css` |
-| Jobs | Postgres queue (`job` table, `FOR UPDATE SKIP LOCKED`) + kv-locked scheduler, run in-process. At-least-once; retries with exponential backoff and jitter; after `max_attempts` a job moves to the dead letter state (`failed_at`), kept 30 days. Finished jobs are pruned after 7 days | No Redis to self-host |
-| Email | React Email 1.0 templates (`packages/emails`), Resend API or SMTP (nodemailer); Mailpit in docker compose | |
+| Jobs | D1 queue (`job` table; a job is claimed by one atomic `UPDATE … RETURNING`) + kv-claimed scheduler, run by a Cron Trigger every minute (`worker.ts` → `/api/cron`, ~45 s budget). At-least-once; retries with exponential backoff and jitter; after `max_attempts` a job moves to the dead letter state (`failed_at`), kept 30 days. Finished jobs are pruned after 7 days | No Queues/Redis needed |
+| Email | React Email 1.0 templates (`packages/emails`), Resend HTTP API (SMTP is not available on Workers) | |
 | AI | `apps/app/src/server/ai/provider.ts`: Anthropic SDK (default `claude-opus-5-5`, structured outputs, server-side refusal fallback) or any OpenAI-compatible endpoint (OpenAI, Ollama, LM Studio) | Every AI feature has a non-AI fallback |
-| Billing | Stripe SDK 23 + adapters for Paddle, Lemon Squeezy, Polar | One normalized `BillingEvent` type |
+| Billing | Stripe SDK 23 (fetch HTTP client, Web Crypto webhook verification) | One normalized `BillingEvent` type, also produced by the REST API |
 
 
 ## Layout
 
 ```
 apps/app            Next.js: /app (founder dashboard), /p/[slug] (public page, apply, partner portal),
-                    /api/v1 (REST), /api/track + /op.js (tracking), /api/webhooks/* (billing), /r/* (short links)
+                    /api/v1 (REST), /api/track + /op.js (tracking), /api/webhooks/* (Stripe), /r/* (short links),
+                    /api/cron (worker, called by the Cron Trigger)
+  worker.ts         Worker entry: OpenNext fetch handler + scheduled handler
+  wrangler.jsonc    D1, R2, cron, compatibility flags
   src/server        domain logic (no React): ingest, commission, attribution, fraud, ledger, payouts,
                     campaigns, analytics, partners, events, jobs, worker, ai/*
   src/app           routes and pages
-  tests             Vitest (PGlite) unit + integration tests
+  tests             Vitest (node:sqlite behind the D1 API) unit + integration tests
   e2e               Playwright tests
-packages/db         Drizzle schema + SQL migrations
+packages/db         Drizzle schema (sqlite-core) + SQL migrations for D1 (incl. hand-written triggers)
 packages/ui         design-system components + tokens (styles.css)
 packages/emails     React Email templates
 packages/sdk        `openpromoter` npm package (REST client, webhook verification, browser helper)
@@ -45,7 +50,8 @@ Tenancy: `workspace` ← `member(role)` → `user`. A workspace owns `program`s;
 - Money: `commission` is an append-mostly ledger. Unique `(program_id, source_key)` makes every write idempotent (`stripe:in_…`, `lead:ref_…`, `bounty:…`, `refund:<commission>:<refund>`). States: pending → approved (after `hold_days`) → paid, plus held and reversed. Refunds after payout create a negative approved row (clawback) that nets out of the next payout. `payout` rows are created `awaiting_approval` and only a signed-in human can approve.
 - Growth: `campaign` (boost | bounty | contest rule JSON), `bounty_submission`, `agent_action` (every AI/automation action with payload + undo), `prospect` (recruiter), `content_asset`, `resource`, `message`.
 - Safety: `fraud_flag`, `audit_log`, `processed_event` (webhook idempotency on provider + event id), `api_key` (sha256 hash + scopes).
-- Platform: `billing_connection` (AES-256-GCM encrypted secrets), `billing_price`, `billing_customer`, `webhook_endpoint`, `webhook_delivery`, `report_subscription`, `saved_view`, `job`, `kv`.
+- Platform: `billing_connection` (AES-256-GCM encrypted secrets; Stripe, plus PayPal and Wise payout credentials), `billing_price`, `billing_customer`, `webhook_endpoint`, `webhook_delivery`, `report_subscription`, `saved_view`, `job`, `kv`.
+- Storage conventions (D1): timestamps are integer epoch milliseconds, booleans 0/1, JSON and former arrays are TEXT holding JSON. Raw SQL compares timestamps with millisecond numbers (`nowMs`, `ms()` in `server/db.ts`).
 
 ## Flows
 
@@ -53,7 +59,7 @@ Tenancy: `workspace` ← `member(role)` → `user`. A workspace owns `program`s;
 
 **Signup (lead).** `openpromoter.signup({ email })` in the browser, or `POST /api/v1/leads` from the server, creates a `referral` in `lead` state.
 
-**Payment.** Stripe → `POST /api/webhooks/stripe/<workspace>` → signature check (`Stripe-Signature`, 5-minute tolerance) → `normalizeStripe` → `ingest()` in one transaction: insert into `processed_event` (duplicate → stop), resolve the referral (coupon → click id → partner code → visitor clicks in window → lead email), compute the commission (`commission.ts`: plan from tier/program, once/months/lifetime window, best live boost), insert with hold date, auto-hold on fraud score, enqueue side effects (bounties, tier promotion, outgoing webhooks, emails) in the same transaction (outbox). Refunds, disputes and subscription changes adjust the ledger. Out-of-order delivery is safe: every handler looks up by external ids and is idempotent.
+**Payment.** Stripe → `POST /api/webhooks/stripe/<workspace>` → signature check (`Stripe-Signature`, 5-minute tolerance) → `normalizeStripe` → `ingest()`: insert into `processed_event` (duplicate → stop; released again if handling fails so Stripe's retry reprocesses — D1 has no interactive transactions), resolve the referral (coupon → click id → partner code → visitor clicks in window → lead email), compute the commission (`commission.ts`: plan from tier/program, once/months/lifetime window, best live boost), insert with hold date, auto-hold on fraud score, enqueue side effects (bounties, tier promotion, outgoing webhooks, emails) in the same transaction (outbox). Refunds, disputes and subscription changes adjust the ledger. Out-of-order delivery is safe: every handler looks up by external ids and is idempotent.
 
 **Payout.** Scheduler (monthly/weekly) or a click creates `awaiting_approval` payouts for partners whose approved balance ≥ minimum. A human approves → commissions are locked to the payout in a transaction → provider call with idempotency key (Stripe Transfer to the partner's Express account, PayPal Payouts `sender_batch_id`, Wise `customerTransactionId`) → paid, or failed with commissions released. Manual payouts are marked paid with a reference. CSV export for accounting.
 
@@ -63,7 +69,7 @@ Tenancy: `workspace` ← `member(role)` → `user`. A workspace owns `program`s;
 
 - Tenant isolation: every route resolves the program through `requireProgram(user, programId, permission)` which checks membership; API keys are scoped to one workspace and checked the same way. Tests in `tests/access.test.ts`.
 - Roles: owner, admin, finance, viewer (`server/access.ts`). Money writes need `money.write`; payout approval also requires a user session (not an API key, not AI).
-- Webhooks in: signature verification for Stripe, Paddle, Lemon Squeezy, Polar; idempotent processing. Webhooks out: `OpenPromoter-Signature: t=…,v1=HMAC-SHA256(secret, "t.body")`, retries with exponential backoff (8 attempts).
+- Webhooks in: Stripe signature verification; idempotent processing. Webhooks out: `OpenPromoter-Signature: t=…,v1=HMAC-SHA256(secret, "t.body")`, retries with exponential backoff (8 attempts).
 - Secrets only from env; provider secrets encrypted at rest (AES-256-GCM, `ENCRYPTION_KEY`); IPs stored as salted hashes; no PII in logs.
 - zod validation on every API input; rate limits on tracking and API; Better Auth rate limits on auth; Next.js server actions are origin-checked (CSRF); cookie-authenticated API routes check `Origin`.
 - SSRF guard on server-side fetches of user URLs (brand extraction, webhooks).
@@ -73,14 +79,16 @@ Tenancy: `workspace` ← `member(role)` → `user`. A workspace owns `program`s;
 
 `HOSTED_MODE=true` enables cloud plans (Stripe Billing on OpenPromoter's own account), usage limits by attributed revenue, a trial and Stripe Connect OAuth. Self-host has the same features with no limits.
 
-## Running several replicas
+## Running on Workers and D1
 
-- **Database pool**: `DATABASE_POOL_MAX` connections per process (default 10). Keep replicas × pool under Postgres `max_connections` (docker compose sets 200).
-- **Rate limits**: counters live in an UNLOGGED Postgres table (`rate_limit`, hashed keys), shared by every replica, including Better Auth's sign-in limits. `RATE_LIMIT_STORE=memory` keeps them per process for a single instance. A Redis store can implement the same `RateLimiter` interface in `server/ratelimit.ts` if Postgres write volume ever matters.
-- **Custom-domain cache**: per process, but a trigger bumps `kv['domains:version']` on any domain or slug change and every replica checks it at most every 5 s, so changes propagate within seconds.
-- **Jobs and schedule**: any number of workers can run `runDueJobs` (SKIP LOCKED); each scheduled task is claimed once per period through an atomic upsert on `kv`; each process runs one tick at a time. Heavy fan-out (daily fraud rescoring) is split into jobs of 200 partners.
-- **Migrations** run at container start; start one replica first when upgrading (index builds in 0002 lock the click table for about a minute per 10M clicks).
+- **One database writer**: D1 serializes writes, so every single statement is atomic. Claims (jobs, payouts, scheduled tasks, locks) are conditional `UPDATE … RETURNING` / upserts, which is what makes them safe across isolates.
+- **No interactive transactions**: `db().transaction(fn)` runs `fn` directly (D1 rejects BEGIN). Multi-step writes are idempotent on unique keys and the flows that must undo earlier steps (webhook ingest, payout approval) compensate explicitly. `withLock` (a kv row with a TTL) replaces Postgres advisory locks.
+- **Bind limit**: a statement binds at most 100 values. Large `IN` lists use `inList` (one JSON parameter through `json_each`) and bulk inserts use `bulkInsert` (`INSERT … SELECT … FROM json_each(?)`, 500 rows per statement), which also keeps the query count per invocation low.
+- **Rate limits**: counters live in D1 (`rate_limit`, hashed keys), shared by every isolate, including Better Auth's sign-in limits; the in-memory limiter is only a fallback when D1 errors.
+- **Custom-domain cache**: per isolate, but a trigger bumps `kv['domains:version']` on any domain or slug change and every isolate checks it at most every 5 s.
+- **Jobs and schedule**: the Cron Trigger runs one tick a minute; each scheduled task is claimed once per period through an atomic upsert on `kv`; heavy fan-out (daily fraud rescoring) is split into jobs of 200 partners.
+- **Migrations**: `pnpm db:migrate:remote` before deploying a version that needs them.
 
 ## Performance notes (10M clicks, 1M referrals, 1M commissions, 10k partners in one program)
 
-Measured on the docker compose Postgres, 2026-11-04. The dashboard home's queries (two overviews, the timeseries and top partners) went from about 5 s to about 0.15 s: clicks come from `click_daily`, money and referral counts from covering indexes, top partners from one grouped scan instead of six correlated subqueries per partner. Remaining full scans are by design and bounded by the program's size: the commissions/customers status totals and exact counts on the list pages, and traffic sources on the analytics page (raw clicks in the range).
+Measured upstream on Postgres, 2026-11-04 (before this fork moved to D1; the same indexes and the `click_daily` rollup exist in D1, but the numbers have not been re-measured). The dashboard home's queries (two overviews, the timeseries and top partners) went from about 5 s to about 0.15 s: clicks come from `click_daily`, money and referral counts from covering indexes, top partners from one grouped scan instead of six correlated subqueries per partner. Remaining full scans are by design and bounded by the program's size: the commissions/customers status totals and exact counts on the list pages, and traffic sources on the analytics page (raw clicks in the range).

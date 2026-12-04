@@ -8,8 +8,7 @@ import { type AppDb, db, type Tx } from "./db";
  * commission (that is what the partner earns and is paid); `commission.fx_rate` converts it into the
  * program's currency for revenue, totals, campaign milestones and tier promotion.
  *
- * Source order: the provider's own merchant-currency figure (Paddle payout totals, Lemon Squeezy USD
- * totals), then the European Central Bank's daily reference rates, kept in kv under `fx:ecb`.
+ * Rates come from the European Central Bank's daily reference rates, kept in kv under `fx:ecb`.
  */
 
 const ECB_URL = "https://www.ecb.europa.eu/stats/eurofxref/eurofxref-daily.xml";
@@ -51,19 +50,13 @@ export function minorRate(from: string, to: string, t: EcbRates | null): number 
   return ((ro / rf) * minorFactor(o)) / minorFactor(f);
 }
 
-/** The rate for one sale: the provider's figure in the program's currency first, then ECB. */
+/** The rate for one sale into the program's currency (ECB). */
 export function saleRate(
-  ev: { amount: number; currency: string; base?: { currency: string; amount: number } | null },
+  ev: { amount: number; currency: string },
   programCurrency: string,
   t: EcbRates | null,
 ): number | null {
   if (ev.currency.toLowerCase() === programCurrency.toLowerCase()) return 1;
-  if (ev.base && ev.amount > 0 && ev.base.amount > 0) {
-    if (ev.base.currency.toLowerCase() === programCurrency.toLowerCase()) return ev.base.amount / ev.amount;
-    // the provider settled in a third currency (say USD for a GBP program): go on from there with ECB
-    const onward = minorRate(ev.base.currency, programCurrency, t);
-    if (onward != null) return (ev.base.amount / ev.amount) * onward;
-  }
   return minorRate(ev.currency, programCurrency, t);
 }
 
@@ -117,26 +110,27 @@ export async function rebaseProgram(programId: string, from: string, to: string)
   const t = to.toLowerCase();
   if (f === t) return;
   const table = await ecbRates();
-  await db().transaction(async (tx) => {
-    await tx
+  const tx = db();
+  const rate = minorRate(f, t, table);
+  // one D1 batch: the three updates apply together or not at all
+  await tx.batch([
+    tx
       .update(commission)
       .set({ fxRate: 1 })
-      .where(and(eq(commission.programId, programId), eq(commission.currency, t)));
-    await tx
+      .where(and(eq(commission.programId, programId), eq(commission.currency, t))),
+    tx
       .update(commission)
       .set({ fxRate: null })
-      .where(and(eq(commission.programId, programId), ne(commission.currency, t)));
-    const rate = minorRate(f, t, table);
+      .where(and(eq(commission.programId, programId), ne(commission.currency, t))),
     // ponytail: with no ECB table yet the stored revenue keeps its old numbers; it is a one-time change
-    if (rate != null)
-      await tx
-        .update(referral)
-        .set({
-          revenue: sql`round(${referral.revenue} * ${rate}::float8)`,
-          mrr: sql`round(${referral.mrr} * ${rate}::float8)`,
-        })
-        .where(eq(referral.programId, programId));
-  });
+    tx
+      .update(referral)
+      .set({
+        revenue: sql`cast(round(${referral.revenue} * ${rate ?? 1}) as integer)`,
+        mrr: sql`cast(round(${referral.mrr} * ${rate ?? 1}) as integer)`,
+      })
+      .where(eq(referral.programId, programId)),
+  ]);
   await fillMissingRates(table);
 }
 

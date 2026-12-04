@@ -12,17 +12,14 @@ import {
 } from "@openpromoter/db";
 import { and, eq, sql } from "drizzle-orm";
 import { describe, expect, it } from "vitest";
-import { hmacHex } from "@/lib/crypto";
 import { createId } from "@/lib/id";
 import { clickWindows, overview, timeseries } from "@/server/analytics";
-import { verifyPaddle } from "@/server/billing/paddle";
-import { verifyPolar } from "@/server/billing/polar";
 import { assertFresh, WebhookSignatureError } from "@/server/billing/types";
-import { db } from "@/server/db";
+import { bulkInsert, db } from "@/server/db";
 import { ingest } from "@/server/ingest";
 import { defineJob, enqueue, runDueJobs } from "@/server/jobs";
 import { applyToProgram } from "@/server/partners";
-import { clientIp, memoryLimiter, postgresLimiter } from "@/server/ratelimit";
+import { clientIp, limit, memoryLimiter } from "@/server/ratelimit";
 import { isPrivateAddress } from "@/server/safe-fetch";
 import { signOAuthState, verifyOAuthState } from "@/server/stripe-service";
 import { redirectClick } from "@/server/tracking";
@@ -69,24 +66,24 @@ describe("security headers", () => {
 });
 
 describe("rate limiter", () => {
-  it("postgres: fixed window shared through the database, keys hashed", async () => {
+  it("D1: fixed window shared through the database, keys hashed", async () => {
     const key = `t:${Math.random()}`;
-    const a = await postgresLimiter.hit(key, 2, 60_000);
-    const b = await postgresLimiter.hit(key, 2, 60_000);
-    const c = await postgresLimiter.hit(key, 2, 60_000);
+    const a = await limit(key, 2, 60_000);
+    const b = await limit(key, 2, 60_000);
+    const c = await limit(key, 2, 60_000);
     expect([a.ok, b.ok, c.ok]).toEqual([true, true, false]);
     expect(c.remaining).toBe(0);
-    expect((await postgresLimiter.hit(`${key}:other`, 2, 60_000)).ok).toBe(true);
+    expect((await limit(`${key}:other`, 2, 60_000)).ok).toBe(true);
     const rows = await db().select().from(rateLimitTable);
     expect(rows.some((r) => r.key.includes(key))).toBe(false);
   });
 
-  it("postgres: the window resets", async () => {
+  it("D1: the window resets", async () => {
     const key = `t:${Math.random()}`;
-    await postgresLimiter.hit(key, 1, 50);
-    expect((await postgresLimiter.hit(key, 1, 50)).ok).toBe(false);
+    await limit(key, 1, 50);
+    expect((await limit(key, 1, 50)).ok).toBe(false);
     await new Promise((r) => setTimeout(r, 80));
-    expect((await postgresLimiter.hit(key, 1, 50)).ok).toBe(true);
+    expect((await limit(key, 1, 50)).ok).toBe(true);
   });
 
   it("memory limiter has the same contract", async () => {
@@ -95,17 +92,15 @@ describe("rate limiter", () => {
     expect(r.map((x) => x.ok)).toEqual([true, false]);
   });
 
-  it("client IP: right-most X-Forwarded-For, spoofed CDN headers ignored unless trusted", () => {
+  it("client IP: cf-connecting-ip (set by Cloudflare's edge) wins over X-Forwarded-For", () => {
     const req = new Request("http://x", {
-      headers: { "x-forwarded-for": "6.6.6.6, 203.0.113.9", "cf-connecting-ip": "6.6.6.6" },
+      headers: { "x-forwarded-for": "6.6.6.6, 203.0.113.9", "cf-connecting-ip": "198.51.100.7" },
     });
-    expect(clientIp(req)).toBe("203.0.113.9");
-    process.env.TRUSTED_IP_HEADER = "cf-connecting-ip";
-    try {
-      expect(clientIp(req)).toBe("6.6.6.6");
-    } finally {
-      delete process.env.TRUSTED_IP_HEADER;
-    }
+    expect(clientIp(req)).toBe("198.51.100.7");
+    // outside production (next dev) the right-most X-Forwarded-For entry is the fallback
+    expect(
+      clientIp(new Request("http://x", { headers: { "x-forwarded-for": "6.6.6.6, 203.0.113.9" } })),
+    ).toBe("203.0.113.9");
   });
 });
 
@@ -116,25 +111,6 @@ describe("webhook replay window", () => {
     expect(() => assertFresh(String(now / 1000 + 299), now)).not.toThrow();
     for (const bad of [String(now / 1000 - 301), String(now / 1000 + 301), "abc", "", null, "1e9", "-1"])
       expect(() => assertFresh(bad, now)).toThrow(WebhookSignatureError);
-  });
-
-  it("Paddle: a correctly signed but non-numeric ts no longer skips the window", () => {
-    const body = '{"event_type":"x","data":{}}';
-    const header = `ts=abc;h1=${hmacHex("s", `abc:${body}`)}`;
-    expect(() => verifyPaddle(body, header, "s", now)).toThrow(/tolerance/);
-  });
-
-  it("Polar: replayed message outside the window is rejected", async () => {
-    const { createHmac } = await import("node:crypto");
-    const body = '{"type":"x","data":{}}';
-    const ts = String(now / 1000 - 3600);
-    const sig = createHmac("sha256", Buffer.from("s", "utf8")).update(`m1.${ts}.${body}`).digest("base64");
-    expect(() => verifyPolar(body, { id: "m1", timestamp: ts, signature: `v1,${sig}` }, "s", now)).toThrow(
-      /tolerance/,
-    );
-    expect(() =>
-      verifyPolar(body, { id: "m1", timestamp: ts, signature: `v1,${sig}` }, "s", Number(ts) * 1000),
-    ).not.toThrow();
   });
 
   it("idempotency is per workspace: one tenant can't pre-claim another's event ids", async () => {
@@ -168,7 +144,7 @@ describe("click rollup", () => {
       isBot: i % 7 === 0,
       createdAt: new Date(base + (i - 20) * 3 * H),
     }));
-    await db().insert(click).values(rows);
+    await bulkInsert(click, rows);
     await db().delete(click).where(eq(click.id, rows[0]!.id));
     await db().update(click).set({ isBot: true }).where(eq(click.id, rows[1]!.id));
     await db()
@@ -178,9 +154,9 @@ describe("click rollup", () => {
     const raw = await db()
       .select({
         partnerId: click.partnerId,
-        day: sql<string>`to_char(${click.createdAt} at time zone 'UTC', 'YYYY-MM-DD')`,
-        clicks: sql<number>`count(*) filter (where not ${click.isBot})::int`,
-        bots: sql<number>`count(*) filter (where ${click.isBot})::int`,
+        day: sql<string>`strftime('%Y-%m-%d', ${click.createdAt} / 1000, 'unixepoch')`,
+        clicks: sql<number>`count(*) filter (where not ${click.isBot})`,
+        bots: sql<number>`count(*) filter (where ${click.isBot})`,
       })
       .from(click)
       .where(eq(click.programId, f.program.id))
@@ -198,13 +174,13 @@ describe("click rollup", () => {
     expect(clickWindows(r).dayFrom).toBe("2026-01-09");
     const o = await overview(f.program.id, r);
     const [{ n }] = (await db()
-      .select({ n: sql<number>`count(*)::int` })
+      .select({ n: sql<number>`count(*)` })
       .from(click)
       .where(
         and(
           eq(click.programId, f.program.id),
           eq(click.isBot, false),
-          sql`${click.createdAt} >= ${r.from.toISOString()}::timestamptz and ${click.createdAt} < ${r.to.toISOString()}::timestamptz`,
+          sql`${click.createdAt} >= ${r.from.getTime()} and ${click.createdAt} < ${r.to.getTime()}`,
         ),
       )) as [{ n: number }];
     expect(n).toBeGreaterThan(0);
@@ -371,6 +347,9 @@ describe("SSRF and OAuth state", () => {
       "fd00::1",
       "fe80::1",
       "[::1]",
+      "::7f00:1",
+      "2002:7f00:1::1",
+      "2001:0:4136:e378::1",
     ])
       expect(isPrivateAddress(ip), ip).toBe(true);
     for (const ip of ["93.184.216.34", "2606:4700::1111", "8.8.8.8"])

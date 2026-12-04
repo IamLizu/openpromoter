@@ -10,7 +10,6 @@ coverage
 *.tsbuildinfo
 test-results
 playwright-report
-.pglite
 .astro
 
 # local working files
@@ -36,3 +35,10 @@ docs/screenshots/*
 !docs/screenshots/app-autopilot-desktop-light.png
 !docs/screenshots/app-partners-desktop-light.png
 !docs/screenshots/launch-film.jpg
+
+# Cloudflare: local D1/R2 state, local secrets and build output
+.wrangler/
+.dev.vars*
+!.dev.vars.example
+.open-next/
+cloudflare-env.d.ts

@@ -3,7 +3,7 @@ import { and, eq, inArray, isNull, like, lte, or, type SQL, sql } from "drizzle-
 import { createId } from "@/lib/id";
 import { formatMoney } from "@/lib/money";
 import { type Actor, audit } from "./audit";
-import { type AppDb, db, type Tx } from "./db";
+import { type AppDb, db, inList, type Tx } from "./db";
 import { holdBounties, releaseBounties, reverseFor } from "./ingest";
 import { enqueue } from "./jobs";
 
@@ -20,7 +20,7 @@ export async function followOverrides(
 ) {
   if (parentIds.length === 0) return 0;
   const now = new Date();
-  const inParents = and(inArray(commission.parentId, parentIds), eq(commission.kind, "override"));
+  const inParents = and(inList(commission.parentId, parentIds), eq(commission.kind, "override"));
   if (action === "hold") await holdBounties(db(), parentIds);
   if (action === "release") await releaseBounties(db(), parentIds);
   if (action === "hold")
@@ -38,7 +38,7 @@ export async function followOverrides(
       await db()
         .update(commission)
         .set({
-          status: sql`case when ${commission.holdUntil} is null or ${commission.holdUntil} <= ${now.toISOString()}::timestamptz then 'approved' else 'pending' end`,
+          status: sql`case when ${commission.holdUntil} is null or ${commission.holdUntil} <= ${now.getTime()} then 'approved' else 'pending' end`,
           heldReason: null,
           updatedAt: now,
         })
@@ -48,7 +48,7 @@ export async function followOverrides(
   let n = 0;
   // a reversed sale also takes back the first-sale bounty it earned
   const followers = and(
-    inArray(commission.parentId, parentIds),
+    inList(commission.parentId, parentIds),
     inArray(commission.kind, ["override", "bounty"]),
   );
   for (const o of await db().select().from(commission).where(followers))
@@ -68,7 +68,7 @@ async function confirmSales(rows: (typeof commission.$inferSelect)[]) {
     await db()
       .update(referral)
       .set({ browserLead: false, browserConfirmedAt: new Date() })
-      .where(and(inArray(referral.id, referralIds), eq(referral.browserLead, true)));
+      .where(and(inList(referral.id, referralIds), eq(referral.browserLead, true)));
   // milestones and tiers leave held sales out, so a released sale may now earn one
   await Promise.all(
     [...new Map(sales.map((x) => [x.partnerId, x])).values()].flatMap((s) => [
@@ -135,7 +135,7 @@ export async function holdCommissions(programId: string, ids: string[], reason: 
     .where(
       and(
         eq(commission.programId, programId),
-        inArray(commission.id, ids),
+        inList(commission.id, ids),
         inArray(commission.status, ["pending", "approved"]),
         // a commission locked to a payout that is being sent can't change; refunds claw it back instead
         isNull(commission.payoutId),
@@ -169,12 +169,12 @@ export async function releaseCommissions(programId: string, ids: string[], actor
   const rows = await db()
     .update(commission)
     .set({
-      status: sql`case when ${commission.holdUntil} is null or ${commission.holdUntil} <= ${now.toISOString()}::timestamptz then 'approved' else 'pending' end`,
+      status: sql`case when ${commission.holdUntil} is null or ${commission.holdUntil} <= ${now.getTime()} then 'approved' else 'pending' end`,
       heldReason: null,
       updatedAt: now,
     })
     .where(
-      and(eq(commission.programId, programId), inArray(commission.id, ids), eq(commission.status, "held")),
+      and(eq(commission.programId, programId), inList(commission.id, ids), eq(commission.status, "held")),
     )
     .returning();
   await followRefunds(
@@ -182,7 +182,7 @@ export async function releaseCommissions(programId: string, ids: string[], actor
     rows.map((r) => r.id),
     ["held"],
     {
-      status: sql`case when ${commission.holdUntil} is null or ${commission.holdUntil} <= ${now.toISOString()}::timestamptz then 'approved' else 'pending' end`,
+      status: sql`case when ${commission.holdUntil} is null or ${commission.holdUntil} <= ${now.getTime()} then 'approved' else 'pending' end`,
       heldReason: null,
     },
   );
@@ -210,7 +210,7 @@ export async function approveCommissions(programId: string, ids: string[], actor
     .where(
       and(
         eq(commission.programId, programId),
-        inArray(commission.id, ids),
+        inList(commission.id, ids),
         inArray(commission.status, ["pending", "held"]),
       ),
     )
@@ -244,7 +244,7 @@ export async function reverseCommissions(programId: string, ids: string[], reaso
     .where(
       and(
         eq(commission.programId, programId),
-        inArray(commission.id, ids),
+        inList(commission.id, ids),
         inArray(commission.status, ["pending", "approved", "held"]),
         isNull(commission.payoutId),
       ),
@@ -405,16 +405,16 @@ export async function balances(programId: string, partnerIds?: string[]): Promis
     .select({
       partnerId: commission.partnerId,
       currency: commission.currency,
-      approved: sql<number>`coalesce(sum(${commission.amount}) filter (where ${commission.status} = 'approved' and ${commission.payoutId} is null), 0)::int`,
-      pending: sql<number>`coalesce(sum(${commission.amount}) filter (where ${commission.status} = 'pending'), 0)::int`,
-      held: sql<number>`coalesce(sum(${commission.amount}) filter (where ${commission.status} = 'held'), 0)::int`,
-      paid: sql<number>`coalesce(sum(${commission.amount}) filter (where ${commission.status} = 'paid'), 0)::int`,
+      approved: sql<number>`coalesce(sum(${commission.amount}) filter (where ${commission.status} = 'approved' and ${commission.payoutId} is null), 0)`,
+      pending: sql<number>`coalesce(sum(${commission.amount}) filter (where ${commission.status} = 'pending'), 0)`,
+      held: sql<number>`coalesce(sum(${commission.amount}) filter (where ${commission.status} = 'held'), 0)`,
+      paid: sql<number>`coalesce(sum(${commission.amount}) filter (where ${commission.status} = 'paid'), 0)`,
     })
     .from(commission)
     .where(
       and(
         eq(commission.programId, programId),
-        partnerIds ? inArray(commission.partnerId, partnerIds) : undefined,
+        partnerIds ? inList(commission.partnerId, partnerIds) : undefined,
       ),
     )
     .groupBy(commission.partnerId, commission.currency);
@@ -436,7 +436,7 @@ export async function payableBalances(programId: string, d: AppDb | Tx = db()) {
       partnerId: commission.partnerId,
       currency: commission.currency,
       test: commission.test,
-      approved: sql<number>`coalesce(sum(${commission.amount}), 0)::int`,
+      approved: sql<number>`coalesce(sum(${commission.amount}), 0)`,
     })
     .from(commission)
     .where(

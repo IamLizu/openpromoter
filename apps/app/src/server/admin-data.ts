@@ -13,21 +13,7 @@ import {
   webhookEndpoint,
   workspace,
 } from "@openpromoter/db";
-import {
-  and,
-  count,
-  desc,
-  eq,
-  gte,
-  ilike,
-  isNotNull,
-  isNull,
-  like,
-  lt,
-  or,
-  type SQL,
-  sql,
-} from "drizzle-orm";
+import { and, count, desc, eq, gte, isNotNull, isNull, like, lt, or, type SQL, sql } from "drizzle-orm";
 import { db } from "./db";
 
 /**
@@ -52,9 +38,9 @@ export async function adminPartners(q: string, p: number, size = 50) {
   const where: SQL | undefined = t
     ? t.includes("@")
       ? like(partner.email, `${t}%`)
-      : or(like(partner.email, `${t}%`), ilike(partner.name, `${t}%`))
+      : or(like(partner.email, `${t}%`), like(partner.name, `${t}%`))
     : undefined;
-  const earned = sql<number>`coalesce((select sum(${commission.amount}) from ${commission} where ${commission.partnerId} = ${P} and ${commission.test} = false),0)::bigint`;
+  const earned = sql<number>`coalesce((select sum(${commission.amount}) from ${commission} where ${commission.partnerId} = ${P} and ${commission.test} = false),0)`;
   const [rows, [total]] = await Promise.all([
     db()
       .select({
@@ -84,7 +70,7 @@ export async function adminPartners(q: string, p: number, size = 50) {
 /** Every account: founders (members of a workspace) and partners (linked to a partner record). */
 export async function adminUsers(q: string, p: number, size = 50) {
   const t = term(q);
-  const where = t ? or(like(user.email, `${t}%`), ilike(user.name, `${t}%`)) : undefined;
+  const where = t ? or(like(user.email, `${t}%`), like(user.name, `${t}%`)) : undefined;
   const [rows, [total]] = await Promise.all([
     db()
       .select({
@@ -94,13 +80,16 @@ export async function adminUsers(q: string, p: number, size = 50) {
         verified: user.emailVerified,
         twoFactor: user.twoFactorEnabled,
         createdAt: user.createdAt,
-        methods: sql<string>`coalesce((select string_agg(distinct ${account.providerId}, ',') from ${account} where ${account.userId} = ${U}),'')`,
-        lastActive: sql<Date | null>`(select max(${session.updatedAt}) from ${session} where ${session.userId} = ${U})`,
+        methods: sql<string>`coalesce((select group_concat(distinct ${account.providerId}) from ${account} where ${account.userId} = ${U}),'')`,
+        lastActive:
+          sql<Date | null>`(select max(${session.updatedAt}) from ${session} where ${session.userId} = ${U})`.mapWith(
+            session.updatedAt,
+          ),
         workspaceId: sql<
           string | null
         >`(select ${member.workspaceId} from ${member} where ${member.userId} = ${U} limit 1)`,
-        workspaces: sql<number>`(select count(*) from ${member} where ${member.userId} = ${U})::int`,
-        partnerOf: sql<number>`(select count(*) from ${partner} where ${partner.userId} = ${U})::int`,
+        workspaces: sql<number>`(select count(*) from ${member} where ${member.userId} = ${U})`,
+        partnerOf: sql<number>`(select count(*) from ${partner} where ${partner.userId} = ${U})`,
       })
       .from(user)
       .where(where)

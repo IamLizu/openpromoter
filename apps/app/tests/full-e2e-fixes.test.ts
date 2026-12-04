@@ -94,7 +94,9 @@ describe("full E2E fixes", () => {
       status: "approved",
     });
     const sys = { type: "system" as const, id: null };
-    await Promise.all([1, 2, 3].map(() => createPayoutBatch(f.program.id, sys)));
+    // concurrent callers are turned away while one batch is being created (a D1 lock row), never doubled
+    const results = await Promise.allSettled([1, 2, 3].map(() => createPayoutBatch(f.program.id, sys)));
+    expect(results.filter((r) => r.status === "fulfilled").length).toBeGreaterThanOrEqual(1);
     const rows = await db().select().from(payout).where(eq(payout.programId, f.program.id));
     expect(rows).toHaveLength(1);
   });

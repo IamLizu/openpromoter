@@ -26,13 +26,13 @@ export default async function PortalHome({ params }: { params: Promise<{ slug: s
   const m = (n: number) => formatMoney(n, p.currency);
   const [[clicks], [refs], bal, series, live, [firstLink]] = await Promise.all([
     db()
-      .select({ n: sql<number>`count(*)::int` })
+      .select({ n: sql<number>`count(*)` })
       .from(click)
       .where(and(eq(click.partnerId, pt.id), eq(click.isBot, false))),
     db()
       .select({
-        leads: sql<number>`count(*)::int`,
-        customers: sql<number>`count(*) filter (where ${referral.convertedAt} is not null)::int`,
+        leads: sql<number>`count(*)`,
+        customers: sql<number>`count(*) filter (where ${referral.convertedAt} is not null)`,
       })
       .from(referral)
       .where(eq(referral.partnerId, pt.id)),
@@ -64,7 +64,7 @@ export default async function PortalHome({ params }: { params: Promise<{ slug: s
   const doneCount = steps.filter((s) => s.done).length;
   const b = mainBalance(bal, p.currency);
   const month = await db()
-    .select({ currency: commission.currency, n: sql<number>`coalesce(sum(${commission.amount}),0)::int` })
+    .select({ currency: commission.currency, n: sql<number>`coalesce(sum(${commission.amount}),0)` })
     .from(commission)
     .where(
       and(

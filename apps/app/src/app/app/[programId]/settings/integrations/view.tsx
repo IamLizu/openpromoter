@@ -8,7 +8,6 @@ import { CodeBlock, CopyField } from "@/components/copy";
 import { useAction } from "@/components/use-action";
 import {
   connectPayoutProviderAction,
-  connectProviderAction,
   connectStripeSettingsAction,
   deleteTestDataAction,
   disconnectAction,
@@ -47,13 +46,11 @@ export function IntegrationsView({
   canBilling: boolean;
   local: boolean;
   oauthUrl: string | null;
-  urls: Record<"stripe" | "paddle" | "lemonsqueezy" | "polar" | "chargebee" | "dodo", string>;
+  urls: Record<"stripe", string>;
   status: Record<string, S>;
 }) {
   const { pending, run } = useAction();
-  const disconnect = (
-    p: "stripe" | "paddle" | "lemonsqueezy" | "polar" | "chargebee" | "dodo" | "paypal" | "wise",
-  ) =>
+  const disconnect = (p: "stripe" | "paypal" | "wise") =>
     status[p] && canBilling ? (
       <Button
         type="button"
@@ -183,75 +180,6 @@ export function IntegrationsView({
           ) : null}
         </CardBody>
       </Card>
-
-      {(["paddle", "lemonsqueezy", "polar", "chargebee", "dodo"] as const).map((p) => (
-        <Card key={p}>
-          <CardHeader
-            title={
-              <BrandTitle brand={p}>
-                {
-                  {
-                    paddle: "Paddle Billing",
-                    lemonsqueezy: "Lemon Squeezy",
-                    polar: "Polar",
-                    chargebee: "Chargebee",
-                    dodo: "Dodo Payments",
-                  }[p]
-                }
-              </BrandTitle>
-            }
-            description={
-              {
-                paddle: "Add a notification destination in Paddle with this URL and paste its secret key.",
-                lemonsqueezy:
-                  "Create a webhook in Lemon Squeezy (Settings > Webhooks) with this URL and a signing secret.",
-                polar: "Add a webhook endpoint in Polar with this URL and paste its secret.",
-                chargebee:
-                  "Add a webhook in Chargebee with this URL and basic authentication; paste the same user:password here.",
-                dodo: "Add a webhook endpoint in Dodo Payments (Developer > Webhooks) with this URL and paste its signing secret. Turn on Sandbox for a test mode endpoint.",
-              }[p]
-            }
-            action={<Status s={status[p] ?? null} />}
-          />
-          <CardBody className="flex flex-col gap-3">
-            <CopyField value={urls[p]} />
-            <form
-              // remount after a save: the reset form would otherwise show the Sandbox switch off for a test connection
-              key={`${p}:${status[p]?.livemode ?? "none"}`}
-              className="flex flex-wrap gap-2 [&>input]:min-w-[180px] [&>input]:flex-1"
-              action={(f) =>
-                run(() => connectProviderAction(programId, p, String(f.get("secret")), !!f.get("sandbox")))
-              }
-            >
-              <Input
-                name="secret"
-                placeholder="Webhook secret"
-                aria-label={`${p} webhook secret`}
-                autoComplete="off"
-                className="font-mono placeholder:font-sans"
-                disabled={!canWrite}
-                required
-              />
-              {p === "lemonsqueezy" ? null : (
-                <label className="flex items-center gap-2 text-xs text-muted">
-                  <Switch
-                    name="sandbox"
-                    value="on"
-                    aria-label="Sandbox"
-                    defaultChecked={status[p] ? !status[p].livemode : false}
-                    disabled={!canWrite}
-                  />{" "}
-                  Sandbox
-                </label>
-              )}
-              <Button type="submit" variant="primary" loading={pending} disabled={!canWrite}>
-                Save
-              </Button>
-              {disconnect(p)}
-            </form>
-          </CardBody>
-        </Card>
-      ))}
 
       <Card>
         <CardHeader

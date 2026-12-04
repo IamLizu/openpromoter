@@ -1,8 +1,8 @@
 import { commission, partner, partnerGroup, referral } from "@openpromoter/db";
-import { and, asc, desc, eq, ilike, or, type SQL, sql } from "drizzle-orm";
+import { and, asc, desc, eq, or, type SQL, sql } from "drizzle-orm";
 import type { Metadata } from "next";
 import { PageHeader } from "@/components/page";
-import { like, listParams, statusIs } from "@/lib/list";
+import { ilike, like, listParams, statusIs } from "@/lib/list";
 import { programCtx } from "@/server/context";
 import { db } from "@/server/db";
 import { baseAmount, baseSale } from "@/server/fx";
@@ -30,9 +30,9 @@ export default async function PartnersPage({
       or(ilike(partner.name, like(lp.q)), ilike(partner.email, like(lp.q)), ilike(partner.code, like(lp.q)))!,
     );
 
-  const revenue = sql<number>`coalesce((select sum(${baseSale}) from ${commission} where ${commission.partnerId} = ${sql.raw('"partner"."id"')}),0)::bigint`;
-  const earned = sql<number>`coalesce((select sum(${baseAmount}) from ${commission} where ${commission.partnerId} = ${sql.raw('"partner"."id"')} and ${commission.status} <> 'reversed'),0)::bigint`;
-  const customers = sql<number>`(select count(*) from ${referral} where ${referral.partnerId} = ${sql.raw('"partner"."id"')} and ${referral.convertedAt} is not null)::int`;
+  const revenue = sql<number>`coalesce((select sum(${baseSale}) from ${commission} where ${commission.partnerId} = ${sql.raw('"partner"."id"')}),0)`;
+  const earned = sql<number>`coalesce((select sum(${baseAmount}) from ${commission} where ${commission.partnerId} = ${sql.raw('"partner"."id"')} and ${commission.status} <> 'reversed'),0)`;
+  const customers = sql<number>`(select count(*) from ${referral} where ${referral.partnerId} = ${sql.raw('"partner"."id"')} and ${referral.convertedAt} is not null)`;
   const sortCol =
     { revenue, earned, customers, name: partner.name, createdAt: partner.createdAt, risk: partner.riskScore }[
       lp.sort?.key ?? "createdAt"
@@ -63,12 +63,12 @@ export default async function PartnersPage({
       .limit(lp.pageSize)
       .offset((lp.page - 1) * lp.pageSize),
     db()
-      .select({ n: sql<number>`count(*)::int` })
+      .select({ n: sql<number>`count(*)` })
       .from(partner)
       .where(and(...where)),
     db().select().from(partnerGroup).where(eq(partnerGroup.programId, programId)).orderBy(partnerGroup.rank),
     db()
-      .select({ status: partner.status, n: sql<number>`count(*)::int` })
+      .select({ status: partner.status, n: sql<number>`count(*)` })
       .from(partner)
       .where(eq(partner.programId, programId))
       .groupBy(partner.status),

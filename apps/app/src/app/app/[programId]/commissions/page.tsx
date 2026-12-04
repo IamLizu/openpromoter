@@ -9,12 +9,12 @@ import {
   PauseCircle,
   Receipt,
 } from "@openpromoter/ui/icons";
-import { and, asc, desc, eq, ilike, or, type SQL, sql } from "drizzle-orm";
+import { and, asc, desc, eq, or, type SQL, sql } from "drizzle-orm";
 import type { Metadata } from "next";
 import Link from "next/link";
 import { AutoRefresh } from "@/components/auto-refresh";
 import { PageHeader } from "@/components/page";
-import { like, listParams, statusIs } from "@/lib/list";
+import { ilike, like, listParams, statusIs } from "@/lib/list";
 import { formatMoney } from "@/lib/money";
 import { programCtx } from "@/server/context";
 import { db } from "@/server/db";
@@ -80,7 +80,7 @@ export default async function CommissionsPage({
     // with no search/partner/kind filter the per-status totals below already hold the count: skip the scan
     lp.q || lp.partner || sp.kind
       ? db()
-          .select({ n: sql<number>`count(*)::int` })
+          .select({ n: sql<number>`count(*)` })
           .from(commission)
           .innerJoin(partner, eq(partner.id, commission.partnerId))
           .where(and(...where))
@@ -88,8 +88,8 @@ export default async function CommissionsPage({
     db()
       .select({
         s: commission.status,
-        n: sql<number>`count(*)::int`,
-        sum: sql<number>`coalesce(sum(${baseAmount}),0)::bigint`,
+        n: sql<number>`count(*)`,
+        sum: sql<number>`coalesce(sum(${baseAmount}),0)`,
       })
       .from(commission)
       .where(

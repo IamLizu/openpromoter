@@ -9,7 +9,7 @@ import {
   program,
   referral,
 } from "@openpromoter/db";
-import { and, desc, eq, gte, inArray, lt, ne, sql } from "drizzle-orm";
+import { and, desc, eq, gte, inArray, isNull, lt, ne, sql } from "drizzle-orm";
 import { z } from "zod";
 import { createId } from "@/lib/id";
 import { toMinor } from "@/lib/money";
@@ -349,17 +349,13 @@ export async function evaluateBounties(
       }
     }
     if (r.trigger === "first_sale" && trigger === "first_sale") {
-      // the job runs after the payment's transaction: a refund replayed in it may already have reversed
-      // the sale, and a hold may have been placed or lifted since, so read the sale as it is now
-      // the sale row is locked until the bounty is in: a refund committing in between waits, then
-      // finds the bounty and reverses it with the sale
+      // the job runs after the payment was booked: a refund replayed since may already have reversed
+      // the sale, and a hold may have been placed or lifted, so read the sale as it is now. D1 has no row
+      // locks; a refund that lands between this read and the grant finds the bounty (parent_id = sale) and
+      // reverses it with the sale, and the re-check after the grant covers the other order.
       const ok = await db().transaction(async (tx) => {
         const [current] = sale
-          ? await tx
-              .select({ status: commission.status })
-              .from(commission)
-              .where(eq(commission.id, sale.id))
-              .for("update")
+          ? await tx.select({ status: commission.status }).from(commission).where(eq(commission.id, sale.id))
           : [];
         if (sale && (!current || current.status === "reversed")) return false;
         await grant(
@@ -373,13 +369,34 @@ export async function evaluateBounties(
           sale?.id ?? null,
           tx,
         );
+        if (sale) {
+          // the sale was reversed while the bounty was being written: undo the bounty with it
+          const [after] = await tx
+            .select({ status: commission.status })
+            .from(commission)
+            .where(eq(commission.id, sale.id));
+          if (!after || after.status === "reversed") {
+            await tx
+              .update(commission)
+              .set({ status: "reversed", updatedAt: new Date() })
+              .where(
+                and(
+                  eq(commission.programId, prog.id),
+                  eq(commission.sourceKey, `bounty:${c.id}:${partnerId}`),
+                  inArray(commission.status, ["pending", "held", "approved"]),
+                  isNull(commission.payoutId),
+                ),
+              );
+            return false;
+          }
+        }
         return true;
       });
       if (ok) granted++;
     }
     if (r.trigger === "revenue_milestone" && r.milestone) {
       const [row] = await db()
-        .select({ rev: sql<number>`coalesce(sum(${baseSale}),0)::int` })
+        .select({ rev: sql<number>`coalesce(sum(${baseSale}),0)` })
         .from(commission)
         // refunded or reversed sales and test sales never count toward a reward
         .where(
@@ -448,7 +465,7 @@ export async function contestStandings(c: typeof campaign.$inferSelect, limit = 
   const metric = c.rule.metric ?? "revenue";
   if (metric === "clicks") {
     return db()
-      .select({ partnerId: click.partnerId, name: partner.name, value: sql<number>`count(*)::int` })
+      .select({ partnerId: click.partnerId, name: partner.name, value: sql<number>`count(*)` })
       .from(click)
       .innerJoin(partner, eq(partner.id, click.partnerId))
       .where(
@@ -465,7 +482,7 @@ export async function contestStandings(c: typeof campaign.$inferSelect, limit = 
   }
   if (metric === "referrals") {
     return db()
-      .select({ partnerId: referral.partnerId, name: partner.name, value: sql<number>`count(*)::int` })
+      .select({ partnerId: referral.partnerId, name: partner.name, value: sql<number>`count(*)` })
       .from(referral)
       .innerJoin(partner, eq(partner.id, referral.partnerId))
       .where(
@@ -483,7 +500,7 @@ export async function contestStandings(c: typeof campaign.$inferSelect, limit = 
     .select({
       partnerId: commission.partnerId,
       name: partner.name,
-      value: sql<number>`coalesce(sum(${baseSale}),0)::int`,
+      value: sql<number>`coalesce(sum(${baseSale}),0)`,
     })
     .from(commission)
     .innerJoin(partner, eq(partner.id, commission.partnerId))
@@ -532,7 +549,7 @@ export async function evaluateTiers(programId: string, partnerId: string) {
   if (!p) return null;
   const groups = await db().select().from(partnerGroup).where(eq(partnerGroup.programId, programId));
   const [row] = await db()
-    .select({ rev: sql<number>`coalesce(sum(${baseSale}),0)::int` })
+    .select({ rev: sql<number>`coalesce(sum(${baseSale}),0)` })
     .from(commission)
     .where(
       and(

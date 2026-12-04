@@ -114,20 +114,20 @@ export default async function Dashboard({
       .orderBy(desc(agentAction.impact), desc(agentAction.createdAt))
       .limit(3),
     db()
-      .select({ n: sql<number>`count(*)::int`, total: sql<number>`coalesce(sum(${payout.amount}),0)::int` })
+      .select({ n: sql<number>`count(*)`, total: sql<number>`coalesce(sum(${payout.amount}),0)` })
       .from(payout)
       .where(and(eq(payout.programId, programId), eq(payout.status, "awaiting_approval"))),
     db()
-      .select({ n: sql<number>`count(*)::int` })
+      .select({ n: sql<number>`count(*)` })
       .from(partner)
       .where(and(eq(partner.programId, programId), eq(partner.status, "pending"))),
     db().select().from(billingConnection).where(eq(billingConnection.workspaceId, prog.workspaceId)),
-    db().select({ n: sql<number>`count(*)::int` }).from(partner).where(eq(partner.programId, programId)),
+    db().select({ n: sql<number>`count(*)` }).from(partner).where(eq(partner.programId, programId)),
     db()
       .select({
         status: commission.status,
-        n: sql<number>`count(*)::int`,
-        total: sql<number>`coalesce(sum(${baseAmount}),0)::bigint`,
+        n: sql<number>`count(*)`,
+        total: sql<number>`coalesce(sum(${baseAmount}),0)`,
       })
       .from(commission)
       .where(and(eq(commission.programId, programId), sql`${commission.amount} <> 0`))

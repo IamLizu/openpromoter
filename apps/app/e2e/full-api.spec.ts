@@ -8,8 +8,8 @@ import { signUp, uid } from "./helpers";
 
 /**
  * Developer surface end to end: REST API v1 (auth, scopes, pagination, filters, errors, idempotency,
- * rate limits, tenant isolation), OpenAPI spec, outgoing webhooks, non-Stripe billing providers
- * (Paddle, Lemon Squeezy, Polar, Chargebee), exports and health. Pure HTTP except account setup,
+ * rate limits, tenant isolation), OpenAPI spec, outgoing webhooks, the billing webhook route,
+ * exports and health. Pure HTTP except account setup,
  * which goes through the UI like a founder would.
  */
 
@@ -18,8 +18,6 @@ const DOCS =
   process.env.SITE_DOCS_DIR ?? `${import.meta.dirname}/../../../../openpromoter-site/apps/www/content/docs`;
 const PASSWORD = "e2e-password-123";
 const hex = (n = 16) => randomBytes(n).toString("hex");
-const now = () => Math.floor(Date.now() / 1000);
-const hmacHex = (key: string | Buffer, s: string) => createHmac("sha256", key).update(s).digest("hex");
 
 type Founder = {
   storage: Awaited<ReturnType<import("@playwright/test").BrowserContext["storageState"]>>;
@@ -45,7 +43,6 @@ const HOOKS = `${DIR}/received-${process.ppid}.jsonl`;
 type State = {
   id: string;
   port: number;
-  secrets: { paddle: string; lemonsqueezy: string; polar: string; chargebee: string };
   endpointSecret: string;
   A?: Founder;
   B?: Founder;
@@ -57,12 +54,6 @@ const S: State = existsSync(STATE)
   : {
       id: uid(),
       port: 0,
-      secrets: {
-        paddle: `pdl_ntfset_${hex(16)}`,
-        lemonsqueezy: `ls_${hex(16)}`,
-        polar: `whsec_${randomBytes(24).toString("base64")}`,
-        chargebee: `cbuser:${hex(12)}`,
-      },
       endpointSecret: "",
       partners: {},
     };
@@ -75,7 +66,6 @@ const received = (): Received[] =>
         .filter(Boolean)
         .map((l) => JSON.parse(l))
     : [];
-const secrets = S.secrets;
 const listenerUrl = () => `http://127.0.0.1:${S.port}/hook`;
 async function pageFor(browser: Browser, f: Founder) {
   const ctx = await browser.newContext({ storageState: f.storage });
@@ -205,9 +195,7 @@ test.describe("developer surface", () => {
     save();
   });
 
-  test("setup: founder A signs up, creates keys, a webhook endpoint and connects 4 providers", async ({
-    browser,
-  }) => {
+  test("setup: founder A signs up, creates keys and a webhook endpoint", async ({ browser }) => {
     test.skip(!!S.A, "already set up in this run");
     const ctx = await browser.newContext();
     const page = await ctx.newPage();
@@ -237,16 +225,6 @@ test.describe("developer surface", () => {
       .textContent())!;
     expect(S.endpointSecret).toMatch(/^whsec_/);
 
-    await page.goto(`/app/${o.programId}/settings/integrations`);
-    let n = 0;
-    for (const [p, s] of Object.entries(secrets)) {
-      const input = page.getByLabel(`${p} webhook secret`);
-      await input.fill(s);
-      await input.locator("xpath=ancestor::form").getByRole("button", { name: "Save" }).click();
-      await expect(page.getByText(/Connected · (live|test)/)).toHaveCount(++n);
-    }
-    await page.reload();
-    await expect(page.getByText(/Connected · (live|test)/)).toHaveCount(4);
     A.storage = await ctx.storageState();
     S.A = A;
     save();
@@ -1040,572 +1018,20 @@ test.describe("developer surface", () => {
     ).toHaveLength(0);
   });
 
-  test("Paddle: signed transaction → commission; partial refund reduces; chargeback holds; bad signatures 400", async ({
-    request,
-  }) => {
-    const url = `/api/webhooks/paddle/${A.workspaceId}`;
-    const send = (body: object, opts: { secret?: string; ts?: number; header?: string | null } = {}) => {
-      const raw = JSON.stringify(body);
-      const ts = opts.ts ?? now();
-      const header =
-        opts.header === undefined
-          ? `ts=${ts};h1=${hmacHex(opts.secret ?? secrets.paddle, `${ts}:${raw}`)}`
-          : opts.header;
-      return request.post(url, {
-        data: raw,
-        headers: { "content-type": "application/json", ...(header ? { "paddle-signature": header } : {}) },
-      });
-    };
-    const click = await json(
-      await api(request, A.keys.full).post("/clicks", { programId: A.programId, code: partners.one!.code }),
-    );
-    const ctm = `ctm_${hex(10)}`;
-    const txn = `txn_${hex(10)}`;
-    const evt = (type: string, data: object) => ({
-      event_id: `evt_${hex(12)}`,
-      event_type: type,
-      occurred_at: new Date().toISOString(),
-      notification_id: `ntf_${hex(12)}`,
-      data,
-    });
-    expect(
-      (
-        await json(
-          await send(
-            evt("customer.created", {
-              id: ctm,
-              name: "Pad Buyer",
-              email: `pad-${id}@e2e.test`,
-              status: "active",
-              custom_data: null,
-              created_at: new Date().toISOString(),
-            }),
-          ),
-        )
-      ).received,
-    ).toBe(true);
-    const completed = evt("transaction.completed", {
-      id: txn,
-      status: "completed",
-      customer_id: ctm,
-      subscription_id: `sub_${hex(10)}`,
-      discount_id: null,
-      custom_data: { op_click: click.clickId },
-      currency_code: "USD",
-      billed_at: new Date().toISOString(),
-      items: [
-        {
-          price: {
-            id: "pri_1",
-            description: "Pro monthly",
-            billing_cycle: { interval: "month", frequency: 1 },
-          },
-          quantity: 1,
-        },
-      ],
-      details: {
-        totals: {
-          subtotal: "10000",
-          discount: "0",
-          tax: "2000",
-          total: "12000",
-          fee: "600",
-          earnings: "9400",
-          grand_total: "12000",
-          currency_code: "USD",
-        },
-      },
-    });
-    const r1 = await json(await send(completed));
-    expect(r1).toEqual({ received: true, duplicate: false });
-    expect((await json(await send(completed))).duplicate).toBe(true);
-    const coms = await json(
-      await api(request, A.keys.read).get(
-        `/programs/${A.programId}/commissions?partnerId=${partners.one!.id}&kind=sale`,
-      ),
-    );
-    const sale = coms.data.find((c: any) => c.saleAmount === 10000);
-    expect(sale, "Paddle sale commission booked").toBeTruthy();
-    const refs = await json(
-      await api(request, A.keys.read).get(`/programs/${A.programId}/referrals?limit=100`),
-    );
-    expect(refs.data.find((r: any) => r.customerId === ctm)).toMatchObject({
-      partnerId: partners.one!.id,
-      status: "active",
-      revenue: 10000,
-    });
-
-    // bad signatures
-    expect((await send(completed, { secret: "wrong" })).status()).toBe(400);
-    expect((await send(completed, { ts: now() - 3600 })).status()).toBe(400);
-    expect((await send(completed, { header: null })).status()).toBe(400);
-    expect((await send(completed, { header: "garbage" })).status()).toBe(400);
-
-    // refund adjustment: pending approval does nothing; approved partial refund of half the subtotal halves it
-    const adj = (status: string) =>
-      evt(status === "pending_approval" ? "adjustment.created" : "adjustment.updated", {
-        id: `adj_${txn}`,
-        action: "refund",
-        type: "partial",
-        status,
-        reason: "error",
-        transaction_id: txn,
-        customer_id: ctm,
-        currency_code: "USD",
-        items: [
-          {
-            id: "adjitm_1",
-            item_id: "txnitm_1",
-            type: "partial",
-            amount: "6000",
-            totals: { subtotal: "5000", tax: "1000", total: "6000" },
-          },
-        ],
-        totals: {
-          subtotal: "5000",
-          tax: "1000",
-          total: "6000",
-          fee: "300",
-          retained_fee: "0",
-          earnings: "4700",
-          currency_code: "USD",
-        },
-      });
-    await json(await send(adj("pending_approval")));
-    let now1 = await json(
-      await api(request, A.keys.read).get(
-        `/programs/${A.programId}/commissions?partnerId=${partners.one!.id}`,
-      ),
-    );
-    expect(now1.data.find((c: any) => c.id === sale.id).status).toBe("pending");
-    await json(await send(adj("approved")));
-    now1 = await json(
-      await api(request, A.keys.read).get(
-        `/programs/${A.programId}/commissions?partnerId=${partners.one!.id}`,
-      ),
-    );
-    const s2 = now1.data.find((c: any) => c.id === sale.id);
-    expect(s2.status, "a 50% Paddle refund must not reverse the whole commission").not.toBe("reversed");
-    const reduction = now1.data.filter(
-      (c: any) => c.kind === "adjustment" && c.referralId === sale.referralId,
-    );
-    expect(reduction.map((c: any) => c.amount)).toEqual([-Math.round(sale.amount / 2)]);
-  });
-
-  test("Paddle: chargeback warning holds the commission", async ({ request }) => {
-    const url = `/api/webhooks/paddle/${A.workspaceId}`;
-    const send = (body: object) => {
-      const raw = JSON.stringify(body);
-      const ts = now();
-      return request.post(url, {
-        data: raw,
-        headers: {
-          "content-type": "application/json",
-          "paddle-signature": `ts=${ts};h1=${hmacHex(secrets.paddle, `${ts}:${raw}`)}`,
-        },
-      });
-    };
-    const ctm = `ctm_${hex(10)}`;
-    const txn = `txn_${hex(10)}`;
-    await json(
-      await send({
-        event_id: `evt_${hex(12)}`,
-        event_type: "transaction.completed",
-        data: {
-          id: txn,
-          customer_id: ctm,
-          subscription_id: null,
-          custom_data: { op_ref: partners.three!.code },
-          currency_code: "USD",
-          billed_at: new Date().toISOString(),
-          items: [{ price: { billing_cycle: null } }],
-          details: { totals: { subtotal: "8000", discount: "1000", tax: "0", total: "7000" } },
-        },
-      }),
-    );
-    const c = (
-      await json(
-        await api(request, A.keys.read).get(
-          `/programs/${A.programId}/commissions?partnerId=${partners.three!.id}&kind=sale`,
-        ),
-      )
-    ).data.find((x: any) => x.saleAmount === 7000);
-    expect(c, "commission on subtotal minus discount").toBeTruthy();
-    await json(
-      await send({
-        event_id: `evt_${hex(12)}`,
-        event_type: "adjustment.created",
-        data: {
-          id: `adj_${hex(6)}`,
-          action: "chargeback_warning",
-          status: "approved",
-          transaction_id: txn,
-          totals: { subtotal: "8000" },
-        },
-      }),
-    );
-    const held = (
-      await json(
-        await api(request, A.keys.read).get(
-          `/programs/${A.programId}/commissions?partnerId=${partners.three!.id}&status=held`,
-        ),
-      )
-    ).data;
-    expect(held.map((x: any) => x.id)).toContain(c.id);
-  });
-
-  test("Lemon Squeezy: signed order → commission; partial refund; subscription; bad signature 400", async ({
-    request,
-  }) => {
-    const url = `/api/webhooks/lemonsqueezy/${A.workspaceId}`;
-    const send = (body: object, secret = secrets.lemonsqueezy, sigOverride?: string) => {
-      const raw = JSON.stringify(body);
-      return request.post(url, {
-        data: raw,
-        headers: {
-          "content-type": "application/json",
-          "x-event-name": (body as any).meta.event_name,
-          "x-signature": sigOverride ?? hmacHex(secret, raw),
-        },
-      });
-    };
-    const click = await json(
-      await api(request, A.keys.full).post("/clicks", { programId: A.programId, code: partners.two!.code }),
-    );
-    const orderId = String(Math.floor(Math.random() * 1e9));
-    const customerId = Math.floor(Math.random() * 1e9);
-    const created = new Date().toISOString();
-    const order = (event: string, attrs: object) => ({
-      meta: { event_name: event, custom_data: { op_click: click.clickId } },
-      data: {
-        type: "orders",
-        id: orderId,
-        attributes: {
-          store_id: 1,
-          customer_id: customerId,
-          identifier: hex(8),
-          order_number: 1001,
-          user_name: "Lem Buyer",
-          user_email: `lem-${id}@e2e.test`,
-          currency: "USD",
-          currency_rate: "1.0",
-          subtotal: 10000,
-          setup_fee: 0,
-          discount_total: 0,
-          tax: 2000,
-          total: 12000,
-          subtotal_usd: 10000,
-          total_usd: 12000,
-          status: "paid",
-          refunded: false,
-          refunded_at: null,
-          refunded_amount: 0,
-          test_mode: false,
-          first_order_item: { product_name: "Pro", variant_name: "Default", price: 10000 },
-          created_at: created,
-          updated_at: created,
-          ...attrs,
-        },
-      },
-    });
-    expect(await json(await send(order("order_created", {})))).toEqual({ received: true, duplicate: false });
-    expect((await send(order("order_created", {}), "wrong")).status()).toBe(400);
-    expect((await send(order("order_created", {}), secrets.lemonsqueezy, "")).status()).toBe(400);
-    const sale = (
-      await json(
-        await api(request, A.keys.read).get(
-          `/programs/${A.programId}/commissions?partnerId=${partners.two!.id}&kind=sale`,
-        ),
-      )
-    ).data.find((c: any) => c.saleAmount === 10000 && c.status === "pending");
-    expect(sale, "Lemon Squeezy sale").toBeTruthy();
-    // partial refund of half the order total (refunded_amount includes tax like total)
-    await json(
-      await send(
-        order("order_refunded", {
-          status: "partial_refund",
-          refunded_amount: 6000,
-          updated_at: new Date(Date.now() + 1000).toISOString(),
-        }),
-      ),
-    );
-    const adj = (
-      await json(
-        await api(request, A.keys.read).get(
-          `/programs/${A.programId}/commissions?partnerId=${partners.two!.id}&kind=adjustment`,
-        ),
-      )
-    ).data.filter((c: any) => c.referralId === sale.referralId);
-    expect(adj.map((c: any) => c.amount)).toEqual([-Math.round(sale.amount / 2)]);
-    // subscription status
-    await json(
-      await send({
-        meta: { event_name: "subscription_cancelled", custom_data: { op_click: click.clickId } },
-        data: {
-          type: "subscriptions",
-          id: String(Date.now()),
-          attributes: {
-            customer_id: customerId,
-            order_id: Number(orderId),
-            status: "cancelled",
-            ends_at: new Date().toISOString(),
-            test_mode: false,
-            updated_at: created,
-          },
-        },
-      }),
-    );
-    const refs = await json(
-      await api(request, A.keys.read).get(`/programs/${A.programId}/referrals?limit=100`),
-    );
-    expect(refs.data.find((r: any) => r.customerId === String(customerId))?.status).toBe("canceled");
-  });
-
-  test("Polar: Standard Webhooks signature (both secret schemes) → commission; partial refund; bad sig 400", async ({
-    request,
-  }) => {
-    const url = `/api/webhooks/polar/${A.workspaceId}`;
-    const send = (body: object, opts: { key?: Buffer; ts?: number; id?: string } = {}) => {
-      const raw = JSON.stringify(body);
-      const wid = opts.id ?? `msg_${hex(10)}`;
-      const ts = String(opts.ts ?? now());
-      const key = opts.key ?? Buffer.from(secrets.polar.slice(6), "base64");
-      const sig = createHmac("sha256", key).update(`${wid}.${ts}.${raw}`).digest("base64");
-      return request.post(url, {
-        data: raw,
-        headers: {
-          "content-type": "application/json",
-          "webhook-id": wid,
-          "webhook-timestamp": ts,
-          "webhook-signature": `v1,${sig}`,
-        },
-      });
-    };
-    const click = await json(
-      await api(request, A.keys.full).post("/clicks", { programId: A.programId, code: partners.three!.code }),
-    );
-    const cust = crypto.randomUUID();
-    const orderId = crypto.randomUUID();
-    const order = (type: string, extra: object) => ({
-      type,
-      timestamp: new Date().toISOString(),
-      data: {
-        id: orderId,
-        status: "paid",
-        paid: true,
-        customer_id: cust,
-        subscription_id: null,
-        product_id: crypto.randomUUID(),
-        discount_id: null,
-        subtotal_amount: 5000,
-        discount_amount: 500,
-        net_amount: 4500,
-        tax_amount: 900,
-        total_amount: 5400,
-        refunded_amount: 0,
-        refunded_tax_amount: 0,
-        currency: "usd",
-        billing_reason: "purchase",
-        metadata: { op_click: click.clickId },
-        created_at: new Date().toISOString(),
-        modified_at: null,
-        customer: { id: cust, email: `pol-${id}@e2e.test`, metadata: {}, external_id: null },
-        product: { name: "Pro", recurring_interval: null },
-        discount: null,
-        ...extra,
-      },
-    });
-    expect(await json(await send(order("order.paid", {})))).toEqual({ received: true, duplicate: false });
-    // a redelivery has the same webhook-id
-    const wid = `msg_${hex(10)}`;
-    await json(await send(order("order.updated", {}), { id: wid }));
-    expect((await json(await send(order("order.updated", {}), { id: wid }))).duplicate).toBe(true);
-    // legacy secret scheme: key = UTF-8 bytes of the whole whsec_ string
-    expect(
-      (await send(order("order.updated", {}), { key: Buffer.from(secrets.polar, "utf8") })).status(),
-    ).toBe(200);
-    expect((await send(order("order.paid", {}), { key: Buffer.from("whsec_other") })).status()).toBe(400);
-    expect((await send(order("order.paid", {}), { ts: now() - 3600 })).status()).toBe(400);
-    expect(
-      (await request.post(url, { data: "{}", headers: { "content-type": "application/json" } })).status(),
-    ).toBe(400);
-    const sale = (
-      await json(
-        await api(request, A.keys.read).get(
-          `/programs/${A.programId}/commissions?partnerId=${partners.three!.id}&kind=sale`,
-        ),
-      )
-    ).data.find((c: any) => c.saleAmount === 4500);
-    expect(sale, "Polar sale on net_amount").toBeTruthy();
-    await json(
-      await send(
-        order("order.refunded", {
-          status: "partially_refunded",
-          refunded_amount: 2250,
-          refunded_tax_amount: 450,
-        }),
-      ),
-    );
-    const adj = (
-      await json(
-        await api(request, A.keys.read).get(
-          `/programs/${A.programId}/commissions?partnerId=${partners.three!.id}&kind=adjustment`,
-        ),
-      )
-    ).data.filter((c: any) => c.referralId === sale.referralId);
-    expect(adj.map((c: any) => c.amount)).toEqual([-Math.round(sale.amount / 2)]);
-    // subscription revoked → canceled
-    await json(
-      await send({
-        type: "subscription.revoked",
-        timestamp: new Date().toISOString(),
-        data: {
-          id: crypto.randomUUID(),
-          customer_id: cust,
-          status: "canceled",
-          canceled_at: new Date().toISOString(),
-        },
-      }),
-    );
-    const refs = await json(
-      await api(request, A.keys.read).get(`/programs/${A.programId}/referrals?limit=100`),
-    );
-    expect(refs.data.find((r: any) => r.customerId === cust)?.status).toBe("canceled");
-  });
-
-  test("Chargebee: basic auth → customer attribution, payment commission, refund via refunded_txn_id, wrong auth 400", async ({
-    request,
-  }) => {
-    const url = `/api/webhooks/chargebee/${A.workspaceId}`;
-    const send = (body: object, creds = secrets.chargebee) =>
-      request.post(url, {
-        data: JSON.stringify(body),
-        headers: {
-          "content-type": "application/json",
-          authorization: `Basic ${Buffer.from(creds).toString("base64")}`,
-        },
-      });
-    const click = await json(
-      await api(request, A.keys.full).post("/clicks", { programId: A.programId, code: partners.four!.code }),
-    );
-    const cus = `cb_${hex(6)}`;
-    const sub = `sub_${hex(6)}`;
-    const txn = `txn_${hex(8)}`;
-    const ev = (type: string, content: object) => ({
-      id: `ev_${hex(10)}`,
-      occurred_at: now(),
-      source: "admin_console",
-      object: "event",
-      api_version: "v2",
-      event_type: type,
-      content,
-    });
-    const customer = {
-      id: cus,
-      email: `cb-${id}@e2e.test`,
-      first_name: "Cee",
-      last_name: "Bee",
-      meta_data: { op_click: click.clickId },
-      created_at: now(),
-    };
-    expect(await json(await send(ev("customer_created", { customer })))).toEqual({
-      received: true,
-      duplicate: false,
-    });
-    expect((await send(ev("customer_created", { customer }), "cbuser:wrong")).status()).toBe(400);
-    expect(
-      (await request.post(url, { data: "{}", headers: { "content-type": "application/json" } })).status(),
-    ).toBe(400);
-    await json(
-      await send(
-        ev("payment_succeeded", {
-          transaction: {
-            id: txn,
-            customer_id: cus,
-            subscription_id: sub,
-            type: "payment",
-            status: "success",
-            amount: 13950,
-            currency_code: "USD",
-            date: now(),
-          },
-          invoice: {
-            id: `inv_${hex(4)}`,
-            customer_id: cus,
-            subscription_id: sub,
-            sub_total: 15000,
-            total: 13950,
-            tax: 0,
-            discounts: [
-              {
-                amount: 1050,
-                entity_type: "document_level_coupon",
-                entity_id: "LAUNCH7",
-                description: "Launch 7%",
-              },
-            ],
-          },
-          customer,
-          subscription: {
-            id: sub,
-            customer_id: cus,
-            status: "active",
-            billing_period: 1,
-            billing_period_unit: "month",
-            mrr: 13950,
-            meta_data: {},
-          },
-        }),
-      ),
-    );
-    const sale = (
-      await json(
-        await api(request, A.keys.read).get(
-          `/programs/${A.programId}/commissions?partnerId=${partners.four!.id}&kind=sale`,
-        ),
-      )
-    ).data.find((c: any) => c.saleAmount === 13950);
-    expect(sale, "Chargebee sale on sub_total minus discounts").toBeTruthy();
-    // a real Chargebee refund links the original payment with refunded_txn_id
-    await json(
-      await send(
-        ev("payment_refunded", {
-          transaction: {
-            id: `txn_${hex(8)}`,
-            customer_id: cus,
-            subscription_id: sub,
-            type: "refund",
-            status: "success",
-            amount: 13950,
-            currency_code: "USD",
-            date: now(),
-            refunded_txn_id: txn,
-          },
-          invoice: { id: "inv_x", total: 13950, sub_total: 15000 },
-          credit_note: { id: "CN-1", total: 13950 },
-          customer,
-        }),
-      ),
-    );
-    const after = (
-      await json(
-        await api(request, A.keys.read).get(
-          `/programs/${A.programId}/commissions?partnerId=${partners.four!.id}`,
-        ),
-      )
-    ).data.find((c: any) => c.id === sale.id);
-    expect(after.status, "full Chargebee refund reverses the commission").toBe("reversed");
-  });
-
   test("webhook route: unknown provider 404, unconfigured workspace 404, oversized body 413", async ({
     request,
   }) => {
-    expect((await request.post(`/api/webhooks/square/${A.workspaceId}`, { data: "{}" })).status()).toBe(404);
-    expect((await request.post(`/api/webhooks/paddle/ws_nope`, { data: "{}" })).status()).toBe(404);
-    expect((await request.post(`/api/webhooks/paddle/${B.workspaceId}`, { data: "{}" })).status()).toBe(404);
-    const big = await request.post(`/api/webhooks/lemonsqueezy/${A.workspaceId}`, {
+    // providers this fork dropped are unknown now
+    for (const gone of ["square", "paddle", "lemonsqueezy", "polar", "chargebee"])
+      expect(
+        (await request.post(`/api/webhooks/${gone}/${A.workspaceId}`, { data: "{}" })).status(),
+        gone,
+      ).toBe(404);
+    expect((await request.post(`/api/webhooks/stripe/ws_nope`, { data: "{}" })).status()).toBe(404);
+    expect((await request.post(`/api/webhooks/stripe/${B.workspaceId}`, { data: "{}" })).status()).toBe(404);
+    const big = await request.post(`/api/webhooks/stripe/${A.workspaceId}`, {
       data: "x".repeat(2_100_000),
-      headers: { "content-type": "application/json", "x-signature": "00" },
+      headers: { "content-type": "application/json", "stripe-signature": "t=0,v1=00" },
     });
     expect(big.status()).toBe(413);
   });
@@ -1692,8 +1118,7 @@ test.describe("developer surface", () => {
     for (const k of ["commissions", "payouts", "referrals", "clicks", "auditLog"])
       expect(Array.isArray(w[k]), k).toBe(true);
     expect(w.payouts.length).toBeGreaterThanOrEqual(2);
-    for (const secret of [...Object.values(secrets), endpointSecret, ...Object.values(A.keys)])
-      expect(wsText).not.toContain(secret);
+    for (const secret of [endpointSecret, ...Object.values(A.keys)]) expect(wsText).not.toContain(secret);
     expect(wsText).not.toContain(B.programId);
 
     const me = await a.get("/api/account/export");

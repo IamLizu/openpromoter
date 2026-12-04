@@ -1,8 +1,9 @@
 import { and, desc, eq, lt, or, type SQL } from "drizzle-orm";
-import type { PgColumn } from "drizzle-orm/pg-core";
+import type { SQLiteColumn } from "drizzle-orm/sqlite-core";
 import { toCsv } from "@/lib/csv";
 
-const PAGE = 5000;
+// one D1 query per page; kept moderate so a page stays well inside a Worker's memory
+const PAGE = 2000;
 const enc = new TextEncoder();
 
 /**
@@ -10,7 +11,7 @@ const enc = new TextEncoder();
  * memory at a time and every query is an index range scan.
  */
 export async function* keyset<T>(
-  cols: { createdAt: PgColumn; id: PgColumn },
+  cols: { createdAt: SQLiteColumn; id: SQLiteColumn },
   fetch: (after: SQL | undefined, order: SQL[], limit: number) => Promise<T[]>,
   cursor: (row: T) => { createdAt: Date; id: string },
 ): AsyncGenerator<T[]> {

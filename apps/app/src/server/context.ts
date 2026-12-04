@@ -78,6 +78,10 @@ export type ActionResult<T = unknown> =
   | { ok: false; error: string };
 
 /** Wraps a server action body: maps thrown errors to a result the client toasts. */
+/** D1/SQLite, R2, binding and network error text (with SQL, table and column names): never shown to users. */
+const DB_ERROR =
+  /^Failed query|D1_|SQLITE|constraint failed|no such |too many SQL variables|syntax error|ECONN|timeout|binding|R2|bucket|fetch failed|network connection|internal error/i;
+
 export async function safe<T>(fn: () => Promise<T>, message?: string): Promise<ActionResult<T>> {
   // every dashboard and portal change runs through here: the public demo stays read-only
   if (isDemoUser(await currentUser().catch(() => null))) return { ok: false, error: DEMO_READ_ONLY };
@@ -95,7 +99,8 @@ export async function safe<T>(fn: () => Promise<T>, message?: string): Promise<A
       return { ok: false, error: "Some fields are invalid. Check the form and try again." };
     // database and driver errors carry SQL and parameters: log them, never show them
     const msg = err instanceof Error ? err.message : "";
-    if (!msg || /^Failed query|syntax error|violates|relation "|column "|ECONN|timeout/i.test(msg)) {
+    const cause = err instanceof Error && err.cause instanceof Error ? err.cause.message : "";
+    if (!msg || DB_ERROR.test(msg) || (cause && DB_ERROR.test(cause))) {
       console.error("[action]", err);
       return { ok: false, error: "Something went wrong. Please try again." };
     }

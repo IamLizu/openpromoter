@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import { expect, type Page, test } from "@playwright/test";
-import postgres from "postgres";
 import Stripe from "stripe";
+import { db } from "./d1";
 import { newFounder } from "./full-settings.helpers";
 
 /**
@@ -17,7 +17,6 @@ test.skip(!process.env.LOCAL_STRIPE || !key, "set LOCAL_STRIPE=1 with Cloud mode
 test.setTimeout(480_000);
 
 const stripe = new Stripe(key ?? "sk_test_x");
-const db = postgres(env.match(/^DATABASE_URL=(.*)$/m)![1]!, { max: 1 });
 test.afterAll(() => db.end());
 const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 5);
 

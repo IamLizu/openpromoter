@@ -3,8 +3,7 @@ import { and, eq } from "drizzle-orm";
 import { afterEach, describe, expect, it } from "vitest";
 import { clientIp } from "@/lib/client-ip";
 import { toCsv } from "@/lib/csv";
-import { normalizeDodo } from "@/server/billing/dodo";
-import type { Json } from "@/server/billing/types";
+import type { BillingEvent, Json, ParsedWebhook } from "@/server/billing/types";
 import { evaluateBounties } from "@/server/campaigns";
 import { db } from "@/server/db";
 import { ingest } from "@/server/ingest";
@@ -13,53 +12,53 @@ import { canCreateWorkspace } from "@/server/setup";
 import { recordClick, recordLead } from "@/server/tracking";
 import { addPartner, fixture } from "./helpers";
 
-const ENV = ["TRUSTED_IP_HEADER", "PEER_IP_HEADER", "TRUSTED_PROXY_CIDRS", "WORKSPACE_CREATORS"] as const;
+const ENV = ["WORKSPACE_CREATORS"] as const;
 afterEach(() => {
   for (const k of ENV) delete process.env[k];
 });
 
 const req = (h: Record<string, string>) => new Request("http://x", { headers: h });
 
-describe("client IP behind Cloudflare with the origin also reachable directly", () => {
-  it("believes cf-connecting-ip only when the connecting peer is Cloudflare", () => {
-    process.env.TRUSTED_IP_HEADER = "cf-connecting-ip";
-    process.env.PEER_IP_HEADER = "x-real-ip";
-    // through Cloudflare: Railway's edge writes the Cloudflare address into x-real-ip
-    expect(clientIp(req({ "x-real-ip": "172.70.1.2", "cf-connecting-ip": "203.0.113.7" }))).toBe(
-      "203.0.113.7",
-    );
-    expect(clientIp(req({ "x-real-ip": "2606:4700:10::1", "cf-connecting-ip": "203.0.113.8" }))).toBe(
-      "203.0.113.8",
-    );
-    // straight to the Railway domain: the forged header is ignored, the real peer is used
-    expect(clientIp(req({ "x-real-ip": "49.47.198.83", "cf-connecting-ip": "1.2.3.4" }))).toBe(
-      "49.47.198.83",
-    );
-    // a Cloudflare peer with junk in the header falls back to the peer
-    expect(clientIp(req({ "x-real-ip": "172.70.1.2", "cf-connecting-ip": "not-an-ip" }))).toBe("172.70.1.2");
+/** Runs `fn` with NODE_ENV=production (the Workers runtime), restoring it afterwards. */
+function inProduction(fn: () => void) {
+  const env = process.env as Record<string, string | undefined>;
+  const before = env.NODE_ENV;
+  env.NODE_ENV = "production";
+  try {
+    fn();
+  } finally {
+    env.NODE_ENV = before;
+  }
+}
+
+describe("client IP on Cloudflare Workers", () => {
+  it("uses cf-connecting-ip, which Cloudflare's edge sets and overwrites", () => {
+    inProduction(() => {
+      expect(clientIp(req({ "cf-connecting-ip": "203.0.113.7" }))).toBe("203.0.113.7");
+      expect(clientIp(req({ "cf-connecting-ip": "2606:4700:10::1" }))).toBe("2606:4700:10::1");
+      expect(clientIp(req({ "cf-connecting-ip": "203.0.113.7", "x-forwarded-for": "6.6.6.6" }))).toBe(
+        "203.0.113.7",
+      );
+    });
   });
 
-  it("TRUSTED_PROXY_CIDRS replaces the Cloudflare list, and the old modes still work", () => {
-    process.env.TRUSTED_IP_HEADER = "fly-client-ip";
-    process.env.PEER_IP_HEADER = "x-real-ip";
-    process.env.TRUSTED_PROXY_CIDRS = "10.0.0.0/8";
-    expect(clientIp(req({ "x-real-ip": "10.1.2.3", "fly-client-ip": "198.51.100.1" }))).toBe("198.51.100.1");
-    expect(clientIp(req({ "x-real-ip": "8.8.8.8", "fly-client-ip": "198.51.100.1" }))).toBe("8.8.8.8");
-    delete process.env.PEER_IP_HEADER;
-    expect(clientIp(req({ "fly-client-ip": "198.51.100.1" }))).toBe("198.51.100.1");
-    delete process.env.TRUSTED_IP_HEADER;
+  it("ignores spoofable forwarding headers in production", () => {
+    inProduction(() => {
+      expect(clientIp(req({ "x-forwarded-for": "6.6.6.6, 203.0.113.9" }))).toBeNull();
+      expect(clientIp(req({ "x-real-ip": "6.6.6.6" }))).toBeNull();
+    });
+  });
+
+  it("rejects values that are not IP addresses", () => {
+    inProduction(() => {
+      expect(clientIp(req({ "cf-connecting-ip": "not-an-ip" }))).toBeNull();
+      expect(clientIp(req({ "cf-connecting-ip": "1.2.3.4, 5.6.7.8" }))).toBeNull();
+    });
+    expect(clientIp(req({ "x-forwarded-for": "junk" }))).toBeNull();
+  });
+
+  it("falls back to the right-most X-Forwarded-For entry outside production (next dev)", () => {
     expect(clientIp(req({ "x-forwarded-for": "6.6.6.6, 203.0.113.9" }))).toBe("203.0.113.9");
-  });
-});
-
-describe("TRUSTED_PROXY_CIDRS typos", () => {
-  it("skip bad entries instead of trusting everyone or throwing", () => {
-    process.env.TRUSTED_IP_HEADER = "cf-connecting-ip";
-    process.env.PEER_IP_HEADER = "x-real-ip";
-    for (const bad of ["10.0.0.0/", "10.0.0.0/0", "10.0.0.0/33", "10.0.0.0/ab", "1.2.3.4/8/9"]) {
-      process.env.TRUSTED_PROXY_CIDRS = bad;
-      expect(clientIp(req({ "x-real-ip": "8.8.8.8", "cf-connecting-ip": "1.2.3.4" }))).toBe("8.8.8.8");
-    }
   });
 });
 
@@ -82,8 +81,71 @@ describe("workspace creation allowlist", () => {
 });
 
 let n = 0;
-const send = (wsId: string, body: Json) =>
-  ingest(wsId, "dodo", normalizeDodo({ ...body, __id: `sec_${++n}_${Math.random()}` }, false));
+/** Hand-built provider-neutral events (what the Stripe adapter or the REST API produce), test mode. */
+function toEvents(body: Json): BillingEvent[] {
+  const d = body.data ?? {};
+  if (body.type === "payment.succeeded")
+    return [
+      {
+        type: "payment",
+        paymentId: d.payment_id,
+        chargeIds: [d.payment_id],
+        customerId: d.customer.customer_id,
+        email: d.customer.email ?? null,
+        subscriptionId: null,
+        amount: Number(d.total_amount) - Number(d.tax ?? 0),
+        currency: String(d.currency).toLowerCase(),
+        interval: null,
+        intervalCount: 1,
+        paidAt: new Date(d.created_at),
+        attribution: { metadata: d.metadata ?? {}, email: d.customer.email ?? null },
+        description: "Payment",
+      },
+    ];
+  if (String(body.type).startsWith("dispute."))
+    return [
+      {
+        type: "dispute",
+        chargeId: d.payment_id,
+        disputeId: d.dispute_id,
+        status: ({ opened: "opened", won: "won", lost: "lost" } as const)[
+          String(body.type).slice(8) as "opened" | "won" | "lost"
+        ],
+      },
+    ];
+  if (body.type === "refund.succeeded" && d.is_partial === false)
+    // a full refund reverses the whole sale: 1 of 1
+    return [
+      {
+        type: "refund",
+        chargeId: d.payment_id,
+        refundKey: `${d.payment_id}:${d.refund_id}`,
+        refunded: 1,
+        charged: 1,
+      },
+    ];
+  if (body.type === "refund.succeeded")
+    return [
+      {
+        type: "refund",
+        chargeId: d.payment_id,
+        refundKey: `${d.payment_id}:${d.refund_id}`,
+        refunded: Number(d.amount),
+        charged: 0,
+        incremental: true,
+      },
+    ];
+  return [];
+}
+const send = (wsId: string, body: Json) => {
+  const parsed: ParsedWebhook = {
+    eventId: `sec_${++n}_${Math.random()}`,
+    eventType: String(body.type),
+    livemode: false,
+    events: toEvents(body),
+  };
+  return ingest(wsId, "api", parsed);
+};
 const paid = (customer: string, paymentId: string, email: string, metadata: Json = {}) => ({
   type: "payment.succeeded",
   data: {
@@ -156,7 +218,7 @@ describe("browser-reported signups", () => {
     const [third] = await db()
       .select()
       .from(commission)
-      .where(and(eq(commission.partnerId, p.id), eq(commission.sourceKey, "dodo:pay_v3")));
+      .where(and(eq(commission.partnerId, p.id), eq(commission.sourceKey, "api:pay_v3")));
     expect(third?.status).toBe("pending");
     const [confirmed] = await db().select().from(referral).where(eq(referral.externalCustomerId, "cus_v"));
     expect(confirmed).toMatchObject({ browserLead: false });

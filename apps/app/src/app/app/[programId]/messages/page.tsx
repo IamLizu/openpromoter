@@ -72,7 +72,7 @@ export default async function MessagesPage({
     .orderBy(desc(message.createdAt))
     .limit(200);
   const [ann] = await db()
-    .select({ n: sql<number>`count(*)::int` })
+    .select({ n: sql<number>`count(*)` })
     .from(message)
     .where(and(eq(message.programId, programId), isNull(message.partnerId)));
   const thread = await db()
@@ -91,8 +91,8 @@ export default async function MessagesPage({
       balances(programId, [sel.id]),
       db()
         .select({
-          revenue: sql<number>`coalesce(sum(${baseSale}),0)::bigint`,
-          customers: sql<number>`(count(distinct ${commission.referralId}) filter (where ${commission.kind} <> 'override'))::int`,
+          revenue: sql<number>`coalesce(sum(${baseSale}),0)`,
+          customers: sql<number>`(count(distinct ${commission.referralId}) filter (where ${commission.kind} <> 'override'))`,
         })
         .from(commission)
         .where(eq(commission.partnerId, sel.id)),

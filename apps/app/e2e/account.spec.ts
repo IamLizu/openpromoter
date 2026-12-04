@@ -1,14 +1,11 @@
 import fs from "node:fs";
 import { expect, type Page, test } from "@playwright/test";
-import postgres from "postgres";
 import Stripe from "stripe";
+import { db } from "./d1";
 import { newFounder, PASSWORD, signIn } from "./full-settings.helpers";
 
 // Accounts made with Google or GitHub have no password. Setting one, two-factor and deleting the
 // account must still work for them, and deleting one program must leave the account alone.
-const url =
-  process.env.DATABASE_URL ?? fs.readFileSync(".env.local", "utf8").match(/^DATABASE_URL=(.*)$/m)![1]!;
-const db = postgres(url, { max: 1, onnotice: () => {} });
 test.afterAll(() => db.end());
 
 const SHOTS = process.env.SHOT_DIR;
@@ -20,7 +17,7 @@ async function asGoogleOnly(email: string) {
            where user_id = (select id from "user" where email = ${email})`;
 }
 const userCount = async (email: string) =>
-  Number((await db`select count(*)::int as n from "user" where email = ${email}`)[0]!.n);
+  Number((await db`select count(*) as n from "user" where email = ${email}`)[0]!.n);
 
 test("Google-only founder sets a password, then signs in with it", async ({ page, browser }) => {
   const email = `g-pw-${id()}@example.test`;
@@ -51,7 +48,7 @@ test("setting a password needs a session from the last day", async ({ page }) =>
   const email = `g-old-${id()}@example.test`;
   const base = await newFounder(page, "Old Session", email, `Gold ${id()}`);
   await asGoogleOnly(email);
-  await db`update session set created_at = now() - interval '2 days'
+  await db`update session set created_at = ${Date.now() - 2 * 86_400_000}
            where user_id = (select id from "user" where email = ${email})`;
   await page.goto(`${base}/settings/account`);
   await page.getByLabel("New password").fill("google-then-pw-123");
@@ -99,7 +96,7 @@ test("Google-only founder deletes the account by typing DELETE", async ({ page }
   await expect(page.getByRole("status")).toContainText("Signing in again starts a new account");
   expect(await userCount(email)).toBe(0);
   if (stripe && subId) expect((await stripe.subscriptions.retrieve(subId)).status).toBe("canceled");
-  const progs = await db`select count(*)::int as n from program where id = ${base.split("/")[2]!}`;
+  const progs = await db`select count(*) as n from program where id = ${base.split("/")[2]!}`;
   expect(progs[0]!.n).toBe(0);
 });
 
@@ -131,12 +128,12 @@ test("two programs with one name: the list marks the current one and deleting it
     ...p,
     id: secondId,
     slug: `${p.slug}-2`,
-    created_at: new Date(Date.now() + 60_000),
+    created_at: Date.now() + 60_000,
     custom_domain: null,
   };
   const cols = Object.keys(copy);
   await db.unsafe(
-    `insert into program (${cols.map((k) => `"${k}"`).join(", ")}) values (${cols.map((_, i) => `$${i + 1}`).join(", ")})`,
+    `insert into program (${cols.map((k) => `"${k}"`).join(", ")}) values (${cols.map(() => "?").join(", ")})`,
     Object.values(copy) as never[],
   );
 
@@ -155,8 +152,8 @@ test("two programs with one name: the list marks the current one and deleting it
   await page.getByRole("button", { name: "Delete program" }).click();
   await page.waitForURL(new RegExp(`${first}$`));
   expect(await userCount(email)).toBe(1);
-  expect((await db`select count(*)::int as n from program where id = ${secondId}`)[0]!.n).toBe(0);
-  expect((await db`select count(*)::int as n from program where id = ${first.split("/")[2]!}`)[0]!.n).toBe(1);
+  expect((await db`select count(*) as n from program where id = ${secondId}`)[0]!.n).toBe(0);
+  expect((await db`select count(*) as n from program where id = ${first.split("/")[2]!}`)[0]!.n).toBe(1);
 });
 
 test("team accounts: an owner with teammates is refused, a teammate leaving or a co-owner keeps the workspace", async ({
@@ -181,7 +178,7 @@ test("team accounts: an owner with teammates is refused, a teammate leaving or a
     await p.getByRole("button", { name: "Delete my account for good" }).click();
   };
   const wsCount = async (ws: string) =>
-    Number((await db`select count(*)::int as n from workspace where id = ${ws}`)[0]!.n);
+    Number((await db`select count(*) as n from workspace where id = ${ws}`)[0]!.n);
 
   // 1. A owns a workspace B works in: refused, nothing deleted
   await del(a, aBase);

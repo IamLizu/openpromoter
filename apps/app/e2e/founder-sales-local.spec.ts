@@ -1,8 +1,8 @@
 import { type ChildProcess, spawn } from "node:child_process";
 import fs from "node:fs";
 import { expect, type Page, test } from "@playwright/test";
-import postgres from "postgres";
 import Stripe from "stripe";
+import { db } from "./d1";
 import { newFounder } from "./full-settings.helpers";
 
 /**
@@ -19,7 +19,6 @@ test.describe.configure({ mode: "serial" });
 test.setTimeout(480_000);
 
 const stripe = new Stripe(key ?? "sk_test_x");
-const db = postgres(env.match(/^DATABASE_URL=(.*)$/m)![1]!, { max: 1 });
 const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 5);
 const EVENTS = [
   "customer.created",
@@ -124,7 +123,7 @@ test("setup: founder connects Stripe, an approved partner exists", async ({ page
            commission_duration = 'months', commission_months = 12 where id = ${progId}`;
   partnerId = `prt_sales${uid()}`;
   await db`insert into partner (id, program_id, workspace_id, email, name, code, status, approved_at)
-           values (${partnerId}, ${progId}, ${wsId}, ${`partner-${uid()}@example.test`}, 'Sally Partner', 'sales', 'approved', now())`;
+           values (${partnerId}, ${progId}, ${wsId}, ${`partner-${uid()}@example.test`}, 'Sally Partner', 'sales', 'approved', ${Date.now()})`;
 
   // forward this founder's Stripe test events to their webhook URL
   const secret = await new Promise<string>((resolve, reject) => {
@@ -149,7 +148,7 @@ test("setup: founder connects Stripe, an approved partner exists", async ({ page
   await page.getByLabel("Webhook signing secret").fill(secret);
   await page.getByRole("button", { name: /^(Connect|Update)$/ }).click();
   await waitFor(
-    async () => (await db`select count(*)::int n from billing_connection where workspace_id = ${wsId}`)[0]!.n,
+    async () => (await db`select count(*) n from billing_connection where workspace_id = ${wsId}`)[0]!.n,
     (n) => n === 1,
     "stripe connected",
   );

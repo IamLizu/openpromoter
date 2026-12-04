@@ -18,7 +18,8 @@ describe("contests", () => {
           programId: f.program.id,
           partnerId: p.id,
           visitorId: `v${i}`,
-          createdAt: new Date(),
+          // a minute back: timestamps are epoch ms, and a click in the same ms as the new end date isn't counted
+          createdAt: new Date(Date.now() - 60_000),
         })) as never,
       );
     const id = `cmp_${Date.now()}`;

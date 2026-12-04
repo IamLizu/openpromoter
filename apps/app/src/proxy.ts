@@ -3,9 +3,10 @@ import { CLIENT_IP_HEADER, clientIp } from "./lib/client-ip";
 import { subdomainRoot, subdomainSlug } from "./lib/subdomain";
 
 /**
- * Custom domain → program slug, cached per process. A trigger bumps kv 'domains:version' whenever a program's
- * domain or slug changes (migration 0002); each replica polls that row at most every 5s and drops its cache
- * when it moves, so a domain change reaches every replica within seconds. Entries also expire after 5 minutes.
+ * Custom domain → program slug, cached per Worker isolate. Triggers bump kv 'domains:version' whenever a
+ * program's domain or slug changes (packages/db/migrations/0001_triggers.sql); each isolate polls that row at most
+ * every 5s and drops its cache when it moves, so a domain change reaches every isolate within seconds. Entries
+ * also expire after 5 minutes.
  */
 const cache = new Map<string, { slug: string | null; home: string | null; at: number }>();
 const MAX_ENTRIES = 10_000;

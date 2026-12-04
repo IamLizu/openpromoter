@@ -122,23 +122,26 @@ export async function generateContentKit(prog: Program, opts: { force?: boolean 
     : base.filter((a) => a.kind !== "banner");
   const assets: Asset[] = [...textAssets, ...base.filter((a) => a.kind === "banner")];
 
-  await db().transaction(async (tx) => {
-    const keep = existing.filter((e) => e.generatedBy === "user");
-    await tx.delete(contentAsset).where(eq(contentAsset.programId, prog.id));
-    if (keep.length) await tx.insert(contentAsset).values(keep);
-    await tx.insert(contentAsset).values(
-      assets.map((a) => ({
-        id: createId("cnt"),
-        programId: prog.id,
-        kind: a.kind,
-        title: a.title,
-        body: a.body,
-        meta: a.meta ?? null,
-        generatedBy: ai ? ("ai" as const) : ("template" as const),
-        sourceHash: hash,
-      })),
-    );
-  });
+  const keep = existing.filter((e) => e.generatedBy === "user");
+  const rows = [
+    ...keep,
+    ...assets.map((a) => ({
+      id: createId("cnt"),
+      programId: prog.id,
+      kind: a.kind,
+      title: a.title,
+      body: a.body,
+      meta: a.meta ?? null,
+      generatedBy: ai ? ("ai" as const) : ("template" as const),
+      sourceHash: hash,
+    })),
+  ];
+  // one D1 batch is atomic: the old kit is never deleted without the new one written. Inserts go in chunks
+  // of 8 rows so no statement passes D1's 100 bound parameters.
+  const d = db();
+  const inserts = [];
+  for (let i = 0; i < rows.length; i += 8) inserts.push(d.insert(contentAsset).values(rows.slice(i, i + 8)));
+  await d.batch([d.delete(contentAsset).where(eq(contentAsset.programId, prog.id)), ...inserts]);
   return { refreshed: true, count: assets.length };
 }
 

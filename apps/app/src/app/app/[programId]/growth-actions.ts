@@ -39,6 +39,7 @@ import { env } from "@/server/env";
 import { rescoreProgram } from "@/server/fraud-run";
 import { releaseCommissions } from "@/server/ledger";
 import { sendMessage, setPartnerStatus } from "@/server/partners";
+import { deleteFile, putFile, resourceKey } from "@/server/storage";
 import { importStripe } from "@/server/stripe-service";
 
 const rv = (programId: string, path = "") =>
@@ -378,6 +379,9 @@ export async function addResourceAction(
       if (!RESOURCE_TYPES.includes(file.type))
         throw new Error("Upload an image, PDF, MP4 or WebM video, or a ZIP file.");
     }
+    // the bytes go to R2 first: a row never points at a missing object
+    const fileKey = file ? resourceKey(programId, id) : null;
+    if (file && fileKey) await putFile(fileKey, await file.arrayBuffer(), file.type);
     await db()
       .insert(resource)
       .values({
@@ -390,9 +394,14 @@ export async function addResourceAction(
           ? {
               fileName: file.name.slice(0, 200),
               fileType: file.type,
-              fileData: Buffer.from(await file.arrayBuffer()),
+              fileKey,
+              fileSize: file.size,
             }
           : {}),
+      })
+      .catch(async (e) => {
+        if (fileKey) await deleteFile(fileKey).catch(() => {});
+        throw e;
       });
     rv(programId, "/content");
     return true;
@@ -402,9 +411,11 @@ export async function addResourceAction(
 export async function deleteResourceAction(programId: string, id: string) {
   return safe(async () => {
     await actionCtx(programId, "program.write");
-    await db()
+    const [gone] = await db()
       .delete(resource)
-      .where(and(eq(resource.id, id), eq(resource.programId, programId)));
+      .where(and(eq(resource.id, id), eq(resource.programId, programId)))
+      .returning({ fileKey: resource.fileKey });
+    if (gone?.fileKey) await deleteFile(gone.fileKey).catch(() => {});
     rv(programId, "/content");
     return true;
   });
@@ -487,7 +498,7 @@ export async function resolveFlagAction(
           );
         // the score drops to the worst flag still open
         const [open] = await db()
-          .select({ n: sql<number>`coalesce(max(${fraudFlag.score}), 0)::int` })
+          .select({ n: sql<number>`coalesce(max(${fraudFlag.score}), 0)` })
           .from(fraudFlag)
           .where(and(eq(fraudFlag.partnerId, f.partnerId), eq(fraudFlag.resolution, "open")));
         await db()

@@ -1,7 +1,6 @@
 import { z } from "zod";
 
 const schema = z.object({
-  DATABASE_URL: z.string().optional(),
   APP_URL: z.string().default("http://localhost:3000"),
   /** Cloud edition: enables plans, limits and Stripe Connect OAuth. */
   HOSTED_MODE: z.enum(["true", "false"]).default("false"),
@@ -11,7 +10,6 @@ const schema = z.object({
   OPENAI_BASE_URL: z.string().optional(),
   AI_PROVIDER: z.enum(["anthropic", "openai", "none"]).optional(),
   AI_MODEL: z.string().optional(),
-  SMTP_URL: z.string().optional(),
   RESEND_API_KEY: z.string().optional(),
   EMAIL_FROM: z.string().default("OpenPromoter <hello@localhost>"),
   STRIPE_CONNECT_CLIENT_ID: z.string().optional(),
@@ -36,8 +34,6 @@ const schema = z.object({
   ADMIN_EMAILS: z.string().optional(),
   CLOUDFLARE_API_TOKEN: z.string().optional(),
   CLOUDFLARE_ZONE_ID: z.string().optional(),
-  /** SNS topic that carries Amazon SES delivery, bounce and complaint notices to /api/webhooks/ses. */
-  SES_SNS_TOPIC_ARN: z.string().optional(),
   /** Free program subdomains: acme.<this> serves program "acme". Needs a wildcard DNS record first. */
   PROGRAM_SUBDOMAINS: z.string().optional(),
   /** Hostname founders CNAME to (defaults to the APP_URL host). */
@@ -45,22 +41,26 @@ const schema = z.object({
   /** Cloudflare Turnstile on sign-up, sign-in, password reset and partner applications (read in captcha.ts). */
   TURNSTILE_SITE_KEY: z.string().optional(),
   TURNSTILE_SECRET_KEY: z.string().optional(),
-  RUN_WORKER: z.enum(["true", "false"]).default("true"),
-  /** Connections per process (read in db.ts). */
-  DATABASE_POOL_MAX: z.coerce.number().int().min(1).max(500).optional(),
-  /** postgres (default, shared by replicas) or memory (single instance). Read in ratelimit.ts. */
-  RATE_LIMIT_STORE: z.enum(["postgres", "memory"]).optional(),
-  /** Header holding the client IP set by your proxy/CDN (e.g. cf-connecting-ip). Read in lib/client-ip.ts. */
-  TRUSTED_IP_HEADER: z.string().optional(),
-  /** Header your platform's edge overwrites with the connecting address (x-real-ip on Railway). */
-  PEER_IP_HEADER: z.string().optional(),
-  /** Comma-separated CIDRs allowed to set TRUSTED_IP_HEADER; Cloudflare's ranges by default for cf-connecting-ip. */
-  TRUSTED_PROXY_CIDRS: z.string().optional(),
-  /** true lets self-hosted webhook endpoints point at private addresses (your own network). */
-  ALLOW_PRIVATE_WEBHOOKS: z.enum(["true", "false"]).optional(),
   /** Comma-separated emails allowed to create workspaces. Unset: anyone who signs up can. */
   WORKSPACE_CREATORS: z.string().optional(),
 });
 
 export const env = schema.parse(process.env);
+
+/**
+ * A public deployment must not run on missing or placeholder secrets: sessions would be forgeable and
+ * provider keys decryptable. Every server module imports env, so a misconfigured Worker answers 500
+ * instead of serving.
+ */
+export function assertSecrets(e: Record<string, string | undefined> = process.env) {
+  const url = e.APP_URL ?? "";
+  const local = /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?(\/|$)/.test(url) || url === "";
+  if (local || e.NODE_ENV === "test") return;
+  for (const k of ["BETTER_AUTH_SECRET", "ENCRYPTION_KEY"] as const) {
+    const v = e[k] ?? "";
+    if (v.length < 32 || v.startsWith("change-me"))
+      throw new Error(`${k} must be set to a random secret of at least 32 characters before serving ${url}`);
+  }
+}
+assertSecrets();
 export const isHosted = () => env.HOSTED_MODE === "true";

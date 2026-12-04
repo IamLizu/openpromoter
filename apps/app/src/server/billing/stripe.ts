@@ -9,8 +9,13 @@ import {
   WebhookSignatureError,
 } from "./types";
 
+/** fetch + Web Crypto: the Stripe SDK's Workers-native transport and signature check (no node:http). */
+const httpClient = Stripe.createFetchHttpClient();
+const cryptoProvider = Stripe.createSubtleCryptoProvider();
+
 export function stripeClient(secret: string) {
   return new Stripe(secret, {
+    httpClient,
     maxNetworkRetries: 2,
     appInfo: { name: "OpenPromoter", url: "https://openpromoter.com" },
   });
@@ -24,7 +29,7 @@ export async function verifyStripe(
 ): Promise<Stripe.Event> {
   if (!signature) throw new WebhookSignatureError("Missing Stripe-Signature header");
   try {
-    return await Stripe.webhooks.constructEventAsync(rawBody, signature, secret, 300);
+    return await Stripe.webhooks.constructEventAsync(rawBody, signature, secret, 300, cryptoProvider);
   } catch (err) {
     throw new WebhookSignatureError((err as Error).message);
   }

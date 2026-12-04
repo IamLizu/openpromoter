@@ -60,7 +60,7 @@ export default async function PartnerPage({
       ? db().select({ id: partner.id, name: partner.name }).from(partner).where(eq(partner.id, p.recruitedBy))
       : Promise.resolve([]),
     db()
-      .select({ n: sql<number>`count(*)::int` })
+      .select({ n: sql<number>`count(*)` })
       .from(partner)
       .where(and(eq(partner.programId, programId), eq(partner.recruitedBy, p.id))),
   ]);
@@ -68,7 +68,7 @@ export default async function PartnerPage({
     db()
       .select({
         l: link,
-        clicks: sql<number>`(select count(*) from ${click} where ${click.linkId} = ${sql.raw('"link"."id"')})::int`,
+        clicks: sql<number>`(select count(*) from ${click} where ${click.linkId} = ${sql.raw('"link"."id"')})`,
       })
       .from(link)
       .where(eq(link.partnerId, partnerId))
@@ -92,7 +92,7 @@ export default async function PartnerPage({
       .from(fraudFlag)
       .where(and(eq(fraudFlag.partnerId, partnerId), eq(fraudFlag.resolution, "open"))),
     db()
-      .select({ n: sql<number>`count(*)::int` })
+      .select({ n: sql<number>`count(*)` })
       .from(click)
       .where(and(eq(click.partnerId, partnerId), eq(click.isBot, false))),
     balances(programId, [partnerId]),
@@ -113,8 +113,8 @@ export default async function PartnerPage({
   // revenue in the program's currency (sales paid in other currencies converted)
   const [rev] = await db()
     .select({
-      revenue: sql<number>`coalesce(sum(${baseSale}),0)::bigint`,
-      customers: sql<number>`(count(distinct ${commission.referralId}) filter (where ${commission.kind} <> 'override'))::int`,
+      revenue: sql<number>`coalesce(sum(${baseSale}),0)`,
+      customers: sql<number>`(count(distinct ${commission.referralId}) filter (where ${commission.kind} <> 'override'))`,
     })
     .from(commission)
     .where(eq(commission.partnerId, partnerId));

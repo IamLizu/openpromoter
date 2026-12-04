@@ -1,7 +1,7 @@
 import { job } from "@openpromoter/db";
 import { and, eq, isNull, lte, sql } from "drizzle-orm";
 import { createId } from "@/lib/id";
-import { type AppDb, db, type Tx } from "./db";
+import { type AppDb, db, exec, query, type Tx } from "./db";
 
 type Handler = (payload: Record<string, unknown>) => Promise<void>;
 const handlers = new Map<string, Handler>();
@@ -30,28 +30,38 @@ export async function enqueue(
 }
 
 /**
- * Claim and run up to `limit` due jobs. Safe to run from many processes (SKIP LOCKED): a job is held by one
- * worker at a time; a worker that dies leaves `locked_at`, and the job is reclaimed after 10 minutes.
- * Delivery is at least once, so handlers must be idempotent (they key writes on ids / unique constraints).
- * Failures retry with exponential backoff and jitter; the last failure moves the job to the dead letter
- * state (`failed_at`), where it stays for inspection.
+ * Claim and run up to `limit` due jobs. The claim is one UPDATE ... RETURNING, atomic because D1 (SQLite) has a
+ * single writer: a job is held by one runner at a time; a runner that dies leaves `locked_at`, and the job is
+ * reclaimed after 10 minutes. Delivery is at least once, so handlers must be idempotent (they key writes on
+ * ids / unique constraints). Failures retry with exponential backoff and jitter; the last failure moves the job
+ * to the dead letter state (`failed_at`), where it stays for inspection.
  */
 export async function runDueJobs(limit = 10): Promise<number> {
-  const claimed = await db().execute<{
-    id: string;
-    name: string;
-    payload: Record<string, unknown>;
-    attempts: number;
-    max_attempts: number;
-  }>(sql`
-    UPDATE job SET locked_at = now(), attempts = attempts + 1
+  const now = Date.now();
+  const rows = (
+    await query<{
+      id: string;
+      name: string;
+      payload: string | null;
+      attempts: number;
+      max_attempts: number;
+    }>(sql`
+    UPDATE job SET locked_at = ${now}, attempts = attempts + 1
     WHERE id IN (
       SELECT id FROM job
-      WHERE done_at IS NULL AND failed_at IS NULL AND run_at <= now() AND attempts < max_attempts
-        AND (locked_at IS NULL OR locked_at < now() - interval '10 minutes')
-      ORDER BY run_at LIMIT ${limit} FOR UPDATE SKIP LOCKED
-    ) RETURNING id, name, payload, attempts, max_attempts`);
-  const rows = Array.isArray(claimed) ? claimed : ((claimed as { rows?: unknown[] }).rows ?? []);
+      WHERE done_at IS NULL AND failed_at IS NULL AND run_at <= ${now} AND attempts < max_attempts
+        AND (locked_at IS NULL OR locked_at < ${now - 10 * 60_000})
+      ORDER BY run_at LIMIT ${limit}
+    ) RETURNING id, name, payload, attempts, max_attempts`)
+  ).map((r) => {
+    let payload: Record<string, unknown> = {};
+    try {
+      payload = r.payload ? (JSON.parse(r.payload) as Record<string, unknown>) : {};
+    } catch {
+      // a payload that isn't JSON fails in its handler and goes to the dead letter
+    }
+    return { ...r, payload };
+  });
   for (const r of rows as {
     id: string;
     name: string;
@@ -104,18 +114,19 @@ export async function pendingJobs(name?: string) {
  * Housekeeping: delete finished jobs after 7 days (in batches), dead-letter jobs whose worker died on the
  * last attempt, and drop dead letters after 30 days.
  */
-export async function pruneJobs() {
-  await db().execute(sql`
-    UPDATE job SET failed_at = now(), last_error = coalesce(last_error, 'worker stopped during the last attempt')
+export async function pruneJobs(now = Date.now()) {
+  const stale = now - 10 * 60_000;
+  await exec(sql`
+    UPDATE job SET failed_at = ${now}, last_error = coalesce(last_error, 'worker stopped during the last attempt')
     WHERE done_at IS NULL AND failed_at IS NULL AND attempts >= max_attempts
-      AND (locked_at IS NULL OR locked_at < now() - interval '10 minutes')`);
+      AND (locked_at IS NULL OR locked_at < ${stale})`);
   for (let i = 0; i < 100; i++) {
-    const res = (await db().execute(sql`
+    const n = await exec(sql`
       DELETE FROM job WHERE id IN (
-        SELECT id FROM job WHERE (done_at < now() - interval '7 days') OR (failed_at < now() - interval '30 days')
-        LIMIT 5000)`)) as unknown as { count?: number; affectedRows?: number };
-    if ((res.count ?? res.affectedRows ?? 0) < 5000) break;
+        SELECT id FROM job WHERE (done_at < ${now - 7 * 86_400_000}) OR (failed_at < ${now - 30 * 86_400_000})
+        LIMIT 5000)`);
+    if (n < 5000) break;
   }
   // the email log keeps 30 days (support questions are about this month, not last year)
-  await db().execute(sql`DELETE FROM email_log WHERE created_at < now() - interval '30 days'`);
+  await exec(sql`DELETE FROM email_log WHERE created_at < ${now - 30 * 86_400_000}`);
 }

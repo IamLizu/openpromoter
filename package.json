@@ -7,16 +7,18 @@
     "node": ">=20.11"
   },
   "scripts": {
-    "dev": "turbo run dev",
+    "dev": "pnpm --filter @openpromoter/app dev",
     "build": "turbo run build",
     "typecheck": "turbo run typecheck",
     "test": "turbo run test",
     "lint": "biome check apps/app/src apps/app/tests apps/app/e2e apps/app/scripts packages/*/src packages/*/test",
     "format": "biome check --write apps/app/src apps/app/tests apps/app/e2e apps/app/scripts packages/*/src packages/*/test",
-    "db:migrate": "pnpm --filter @openpromoter/db migrate",
     "db:generate": "pnpm --filter @openpromoter/db generate",
     "db:seed": "pnpm --filter @openpromoter/app seed",
-    "e2e": "pnpm --filter @openpromoter/app e2e"
+    "e2e": "pnpm --filter @openpromoter/app e2e",
+    "deploy": "pnpm --filter @openpromoter/app deploy",
+    "db:migrate:local": "pnpm --filter @openpromoter/app db:migrate:local",
+    "db:migrate:remote": "pnpm --filter @openpromoter/app db:migrate:remote"
   },
   "devDependencies": {
     "@biomejs/biome": "2.6.4",

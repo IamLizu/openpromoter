@@ -14,9 +14,9 @@ export default async function InstallSettings({ params }: { params: Promise<{ pr
   const { program: p } = await programCtx(programId);
   const s = snippets(env.APP_URL, p.slug, p.id, p.doubleSided.enabled ? p.doubleSided.stripeCouponId : null);
   const [[clicks], [paid], conns] = await Promise.all([
-    db().select({ n: sql<number>`count(*)::int` }).from(click).where(eq(click.programId, p.id)),
+    db().select({ n: sql<number>`count(*)` }).from(click).where(eq(click.programId, p.id)),
     db()
-      .select({ n: sql<number>`count(*)::int` })
+      .select({ n: sql<number>`count(*)` })
       .from(referral)
       .where(and(eq(referral.programId, p.id), isNotNull(referral.convertedAt))),
     db().select().from(billingConnection).where(eq(billingConnection.workspaceId, p.workspaceId)),
@@ -85,10 +85,6 @@ export default async function InstallSettings({ params }: { params: Promise<{ pr
       <CodeBlock
         label="Prompt for your AI coding agent (Claude Code, Codex, Cursor, Copilot or any other)"
         code={s.prompt}
-      />
-      <CodeBlock
-        label="Paddle, Lemon Squeezy, Polar and Dodo Payments"
-        code={`// Pass the click id as custom data at checkout:\n// Paddle.js:      Paddle.Checkout.open({ customData: { op_click: window.openpromoter.clickId } })\n// Lemon Squeezy:  checkout URL ?checkout[custom][op_click]=<clickId>\n// Polar:          checkout metadata: { op_click: <clickId> }\n// Dodo Payments:  checkout session metadata: { op_click: <clickId> }, or payment link ?metadata_op_click=<clickId>`}
       />
     </>
   );

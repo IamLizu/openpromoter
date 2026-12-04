@@ -48,8 +48,8 @@ export default async function PayoutsPage({ params }: { params: Promise<{ progra
       .limit(100),
     db()
       .select({
-        total: sql<number>`coalesce(sum(${payout.amount}),0)::bigint`,
-        n: sql<number>`count(*)::int`,
+        total: sql<number>`coalesce(sum(${payout.amount}),0)`,
+        n: sql<number>`count(*)`,
       })
       .from(payout)
       .where(and(eq(payout.programId, programId), eq(payout.status, "paid"))),

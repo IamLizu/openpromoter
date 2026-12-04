@@ -1,7 +1,7 @@
 import { click, clickDaily, commission, link, partner, payout, referral } from "@openpromoter/db";
 import { and, desc, eq, gte, inArray, isNull, lt, type SQL, sql } from "drizzle-orm";
 import { cache } from "react";
-import { db, query } from "./db";
+import { utcDay as dayExpr, db, ms, query } from "./db";
 import { baseAmount, baseSale } from "./fx";
 import { notImported } from "./ledger";
 
@@ -38,11 +38,11 @@ export const previous = (r: Range): Range => {
 };
 
 const num = (v: unknown) => Number(v ?? 0);
-/** Dates inside raw sql`` must be strings for postgres.js. */
-export const tsz = (d: Date | number) => sql`${new Date(d).toISOString()}::timestamptz`;
+/** Dates inside raw sql`` are bound as epoch milliseconds (D1 refuses Date objects). */
+export const tsz = (d: Date | number) => sql`${ms(d)}`;
 const iso = (t: number) => new Date(t).toISOString().slice(0, 10);
-/** UTC day of a timestamptz, as YYYY-MM-DD (independent of the session time zone). */
-const utcDay = (col: unknown) => sql<string>`to_char(${col} at time zone 'UTC', 'YYYY-MM-DD')`;
+/** UTC day of an epoch-ms column, as YYYY-MM-DD. */
+const utcDay = (col: unknown) => sql<string>`${dayExpr(col)}`;
 
 /**
  * Splits a range for click counts: whole UTC days come from `click_daily` (kept exact by triggers),
@@ -77,14 +77,14 @@ const edgeClicks = (r: Range, cols: SQL, owner: SQL, extra?: SQL) =>
 async function clickTotals(programId: string, r: Range) {
   const w = clickWindows(r);
   const [row] = await query<{ n: number; b: number; partners: number }>(sql`
-    select coalesce(sum(n),0)::int as n, coalesce(sum(b),0)::int as b,
-      (count(*) filter (where n + b > 0))::int as partners
+    select coalesce(sum(n),0) as n, coalesce(sum(b),0) as b,
+      (count(*) filter (where n + b > 0)) as partners
     from (
       select partner_id, sum(n) as n, sum(b) as b from (
         select ${clickDaily.partnerId} as partner_id, ${clickDaily.clicks} as n, ${clickDaily.bots} as b from ${clickDaily}
-        where ${clickDaily.programId} = ${programId} and ${clickDaily.day} >= ${w.dayFrom}::date and ${clickDaily.day} < ${w.dayTo}::date
+        where ${clickDaily.programId} = ${programId} and ${clickDaily.day} >= ${w.dayFrom} and ${clickDaily.day} < ${w.dayTo}
         union all
-        ${edgeClicks(r, sql`${click.partnerId}, (not ${click.isBot})::int, ${click.isBot}::int`, sql`${click.programId} = ${programId}`)}
+        ${edgeClicks(r, sql`${click.partnerId}, (not ${click.isBot}), ${click.isBot}`, sql`${click.programId} = ${programId}`)}
       ) x group by partner_id
     ) y`);
   return { clicks: num(row?.n), bots: num(row?.b), activePartners: num(row?.partners) };
@@ -95,19 +95,19 @@ const programBalances = cache(async (programId: string) => {
   const [mrr, owed] = await Promise.all([
     db()
       .select({
-        mrr: sql<number>`coalesce(sum(${referral.mrr}),0)::bigint`,
-        active: sql<number>`count(*)::int`,
+        mrr: sql<number>`coalesce(sum(${referral.mrr}),0)`,
+        active: sql<number>`count(*)`,
       })
       .from(referral)
       .where(and(eq(referral.programId, programId), inArray(referral.status, ["active", "trialing"]))),
     db()
       .select({
-        approved: sql<number>`coalesce(sum(${baseAmount}) filter (where ${commission.status}='approved' and ${commission.payoutId} is null),0)::bigint`,
-        pending: sql<number>`coalesce(sum(${baseAmount}) filter (where ${commission.status}='pending'),0)::bigint`,
-        held: sql<number>`coalesce(sum(${baseAmount}) filter (where ${commission.status}='held'),0)::bigint`,
+        approved: sql<number>`coalesce(sum(${baseAmount}) filter (where ${commission.status}='approved' and ${commission.payoutId} is null),0)`,
+        pending: sql<number>`coalesce(sum(${baseAmount}) filter (where ${commission.status}='pending'),0)`,
+        held: sql<number>`coalesce(sum(${baseAmount}) filter (where ${commission.status}='held'),0)`,
       })
       .from(commission)
-      // the WHERE only narrows to the statuses the sums read; lets Postgres skip paid/reversed history
+      // the WHERE only narrows to the statuses the sums read; lets SQLite skip paid/reversed history
       .where(
         and(eq(commission.programId, programId), inArray(commission.status, ["approved", "pending", "held"])),
       ),
@@ -122,8 +122,8 @@ const overviewCached = cache(async (programId: string, fromMs: number, toMs: num
     clickTotals(programId, r),
     db()
       .select({
-        leads: sql<number>`count(*)::int`,
-        customers: sql<number>`count(*) filter (where ${referral.convertedAt} is not null)::int`,
+        leads: sql<number>`count(*)`,
+        customers: sql<number>`count(*) filter (where ${referral.convertedAt} is not null)`,
       })
       .from(referral)
       .where(
@@ -135,7 +135,7 @@ const overviewCached = cache(async (programId: string, fromMs: number, toMs: num
         ),
       ),
     db()
-      .select({ n: sql<number>`count(*)::int` })
+      .select({ n: sql<number>`count(*)` })
       .from(referral)
       .where(
         and(
@@ -146,8 +146,8 @@ const overviewCached = cache(async (programId: string, fromMs: number, toMs: num
       ),
     db()
       .select({
-        revenue: sql<number>`coalesce(sum(${baseSale}),0)::bigint`,
-        commissions: sql<number>`coalesce(sum(${baseAmount}) filter (where ${commission.status} <> 'reversed'),0)::bigint`,
+        revenue: sql<number>`coalesce(sum(${baseSale}),0)`,
+        commissions: sql<number>`coalesce(sum(${baseAmount}) filter (where ${commission.status} <> 'reversed'),0)`,
       })
       .from(commission)
       .where(
@@ -160,7 +160,7 @@ const overviewCached = cache(async (programId: string, fromMs: number, toMs: num
       ),
     programBalances(programId),
     db()
-      .select({ n: sql<number>`coalesce(sum(${payout.amount}),0)::bigint` })
+      .select({ n: sql<number>`coalesce(sum(${payout.amount}),0)` })
       .from(payout)
       .where(
         and(
@@ -209,14 +209,14 @@ export async function timeseries(programId: string, r: Range) {
   const w = clickWindows(r);
   const [clicks, refs, custs, money] = await Promise.all([
     query<{ d: string; n: number }>(sql`
-      select d, sum(n)::int as n from (
-        select to_char(${clickDaily.day}, 'YYYY-MM-DD') as d, ${clickDaily.clicks} as n from ${clickDaily}
-        where ${clickDaily.programId} = ${programId} and ${clickDaily.day} >= ${w.dayFrom}::date and ${clickDaily.day} < ${w.dayTo}::date
+      select d, sum(n) as n from (
+        select ${clickDaily.day} as d, ${clickDaily.clicks} as n from ${clickDaily}
+        where ${clickDaily.programId} = ${programId} and ${clickDaily.day} >= ${w.dayFrom} and ${clickDaily.day} < ${w.dayTo}
         union all
         ${edgeClicks(r, sql`${utcDay(click.createdAt)}, 1`, sql`${click.programId} = ${programId}`, sql`not ${click.isBot}`)}
       ) x group by d`),
     db()
-      .select({ d: utcDay(referral.createdAt), n: sql<number>`count(*)::int` })
+      .select({ d: utcDay(referral.createdAt), n: sql<number>`count(*)` })
       .from(referral)
       .where(
         and(
@@ -228,7 +228,7 @@ export async function timeseries(programId: string, r: Range) {
       )
       .groupBy(sql`1`),
     db()
-      .select({ d: utcDay(referral.convertedAt), n: sql<number>`count(*)::int` })
+      .select({ d: utcDay(referral.convertedAt), n: sql<number>`count(*)` })
       .from(referral)
       .where(
         and(
@@ -241,8 +241,8 @@ export async function timeseries(programId: string, r: Range) {
     db()
       .select({
         d: utcDay(commission.createdAt),
-        revenue: sql<number>`coalesce(sum(${baseSale}),0)::bigint`,
-        commissions: sql<number>`coalesce(sum(${baseAmount}),0)::bigint`,
+        revenue: sql<number>`coalesce(sum(${baseSale}),0)`,
+        commissions: sql<number>`coalesce(sum(${baseAmount}),0)`,
       })
       .from(commission)
       .where(
@@ -320,12 +320,12 @@ export async function topPartners(programId: string, r: Range, limit = 10) {
       avatarUrl: partner.avatarUrl,
       email: partner.email,
       status: partner.status,
-      revenue: sql<number>`coalesce(${c.revenue},0)::bigint`,
-      commissions: sql<number>`coalesce(${c.commissions},0)::bigint`,
-      clicks: sql<number>`((select coalesce(sum(${clickDaily.clicks}),0) from ${clickDaily} where ${clickDaily.partnerId} = ${me} and ${clickDaily.day} >= ${w.dayFrom}::date and ${clickDaily.day} < ${w.dayTo}::date) + ${edgeCount})::int`,
-      customers: sql<number>`(select count(*) from ${referral} where ${referral.partnerId} = ${me} and ${referral.convertedAt} >= ${tsz(r.from)} and ${referral.convertedAt} < ${tsz(r.to)})::int`,
-      lifetimeRevenue: sql<number>`coalesce((select sum(${referral.revenue}) from ${referral} where ${referral.partnerId} = ${me}),0)::bigint`,
-      lifetimeCustomers: sql<number>`(select count(*) from ${referral} where ${referral.partnerId} = ${me} and ${referral.convertedAt} is not null)::int`,
+      revenue: sql<number>`coalesce(${c.revenue},0)`,
+      commissions: sql<number>`coalesce(${c.commissions},0)`,
+      clicks: sql<number>`((select coalesce(sum(${clickDaily.clicks}),0) from ${clickDaily} where ${clickDaily.partnerId} = ${me} and ${clickDaily.day} >= ${w.dayFrom} and ${clickDaily.day} < ${w.dayTo}) + ${edgeCount})`,
+      customers: sql<number>`(select count(*) from ${referral} where ${referral.partnerId} = ${me} and ${referral.convertedAt} >= ${tsz(r.from)} and ${referral.convertedAt} < ${tsz(r.to)})`,
+      lifetimeRevenue: sql<number>`coalesce((select sum(${referral.revenue}) from ${referral} where ${referral.partnerId} = ${me}),0)`,
+      lifetimeCustomers: sql<number>`(select count(*) from ${referral} where ${referral.partnerId} = ${me} and ${referral.convertedAt} is not null)`,
     })
     .from(partner)
     .leftJoin(c, eq(c.partnerId, partner.id))
@@ -349,7 +349,7 @@ export async function topPartners(programId: string, r: Range, limit = 10) {
 export async function funnel(programId: string, r: Range) {
   const o = await overview(programId, r);
   const [trials] = await db()
-    .select({ n: sql<number>`count(*)::int` })
+    .select({ n: sql<number>`count(*)` })
     .from(referral)
     .where(
       and(
@@ -368,23 +368,31 @@ export async function funnel(programId: string, r: Range) {
   ];
 }
 
+/** Now minus `months` calendar months (Postgres `now() - interval 'N months'`). */
+function monthsAgo(months: number, now = new Date()) {
+  const d = new Date(now);
+  d.setUTCMonth(d.getUTCMonth() - months);
+  return d;
+}
+
+/** The host of a referrer URL: the text between '://' and the next '/', '' without a scheme. */
+export const referrerHost = (col: unknown) => {
+  const after = sql`substr(${col}, instr(${col}, '://') + 3)`;
+  return sql`case when instr(${col}, '://') > 0 then (case when instr(${after}, '/') > 0 then substr(${after}, 1, instr(${after}, '/') - 1) else ${after} end) else '' end`;
+};
+
 /** Monthly cohorts by first payment: how many customers and how much revenue each cohort kept. */
 export async function cohorts(programId: string, months = 6) {
   const rows = await db()
     .select({
-      cohort: sql<string>`to_char(date_trunc('month', ${referral.convertedAt}), 'YYYY-MM')`,
-      customers: sql<number>`count(*)::int`,
-      active: sql<number>`count(*) filter (where ${referral.status} in ('active','trialing'))::int`,
-      revenue: sql<number>`coalesce(sum(${referral.revenue}),0)::bigint`,
-      avgInvoices: sql<number>`coalesce(avg(${referral.paidInvoices}),0)::float`,
+      cohort: sql<string>`strftime('%Y-%m', ${referral.convertedAt} / 1000, 'unixepoch')`,
+      customers: sql<number>`count(*)`,
+      active: sql<number>`count(*) filter (where ${referral.status} in ('active','trialing'))`,
+      revenue: sql<number>`coalesce(sum(${referral.revenue}),0)`,
+      avgInvoices: sql<number>`coalesce(avg(${referral.paidInvoices}),0)`,
     })
     .from(referral)
-    .where(
-      and(
-        eq(referral.programId, programId),
-        sql`${referral.convertedAt} >= now() - (${months} || ' months')::interval`,
-      ),
-    )
+    .where(and(eq(referral.programId, programId), gte(referral.convertedAt, monthsAgo(months))))
     .groupBy(sql`1`)
     .orderBy(sql`1`);
   return rows.map((x) => ({
@@ -414,9 +422,9 @@ export async function topSources(programId: string, r: Range, limit = 10) {
   const [bySource, byLink] = await Promise.all([
     db()
       .select({
-        source: sql<string>`coalesce(${click.utm}->>'utm_source', nullif(split_part(split_part(${click.referrer}, '://', 2), '/', 1), ''), 'direct')`,
-        clicks: sql<number>`count(*)::int`,
-        customers: sql<number>`coalesce(sum(${conv.n}),0)::int`,
+        source: sql<string>`coalesce(${click.utm}->>'utm_source', nullif(${referrerHost(click.referrer)}, ''), 'direct')`,
+        clicks: sql<number>`count(*)`,
+        customers: sql<number>`coalesce(sum(${conv.n}),0)`,
       })
       .from(click)
       .leftJoin(conv, eq(conv.clickId, click.id))
@@ -437,8 +445,8 @@ export async function topSources(programId: string, r: Range, limit = 10) {
         label: link.label,
         destination: link.destination,
         partner: partner.name,
-        clicks: sql<number>`count(${click.id})::int`,
-        customers: sql<number>`coalesce(sum(${conv.n}),0)::int`,
+        clicks: sql<number>`count(${click.id})`,
+        customers: sql<number>`coalesce(sum(${conv.n}),0)`,
       })
       .from(link)
       .innerJoin(partner, eq(partner.id, link.partnerId))
@@ -475,8 +483,8 @@ export async function partnersWithCustomers(programId: string, r: Range) {
     .select({
       id: partner.id,
       name: partner.name,
-      customers: sql<number>`count(*)::int`,
-      revenue: sql<number>`coalesce(sum(${referral.revenue}),0)::bigint`,
+      customers: sql<number>`count(*)`,
+      revenue: sql<number>`coalesce(sum(${referral.revenue}),0)`,
     })
     .from(referral)
     .innerJoin(partner, eq(partner.id, referral.partnerId))

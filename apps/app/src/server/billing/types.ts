@@ -1,4 +1,5 @@
-export type Provider = "stripe" | "paddle" | "lemonsqueezy" | "polar" | "chargebee" | "dodo" | "api";
+/** Where a sale came from: Stripe webhooks, or the REST API (`POST /api/v1/conversions`). */
+export type Provider = "stripe" | "api";
 
 export interface Attribution {
   clientReferenceId?: string | null;
@@ -7,7 +8,7 @@ export interface Attribution {
   email?: string | null;
 }
 
-/** Provider-neutral billing events. Every adapter maps its webhooks to these. */
+/** Provider-neutral billing events. The Stripe adapter (billing/stripe.ts) and the REST API map to these. */
 export type BillingEvent =
   | {
       type: "customer";
@@ -35,8 +36,6 @@ export type BillingEvent =
       /** paid amount excluding tax, minor units */
       amount: number;
       currency: string;
-      /** The same sale in the merchant's own currency, when the provider reports it (Paddle, Lemon Squeezy). */
-      base?: { currency: string; amount: number } | null;
       interval: string | null;
       intervalCount: number;
       paidAt: Date;
@@ -54,7 +53,7 @@ export type BillingEvent =
       refunded: number;
       /** What the charge was for; 0 when the provider doesn't say (the booked sale amount is used). */
       charged: number;
-      /** `refunded` is this one refund only (Paddle adjustments, Chargebee refunds), not the running total. */
+      /** `refunded` is this one refund only, not the running total. */
       incremental?: boolean;
     }
   | { type: "dispute"; chargeId: string; disputeId: string; status: "opened" | "won" | "lost" }
@@ -94,15 +93,6 @@ export const toDate = (v: unknown): Date => {
   if (typeof v === "string") return new Date(v);
   return new Date();
 };
-
-/** amount × (merchant-currency figure / same figure in the sale currency), or null when it is missing. */
-export function scaled(amount: number, sale: unknown, merchant: unknown, currency: unknown) {
-  const s = Number(sale);
-  const m = Number(merchant);
-  return s > 0 && m > 0 && typeof currency === "string" && currency
-    ? { currency: currency.toLowerCase(), amount: Math.round((amount * m) / s) }
-    : null;
-}
 
 export const strRecord = (v: unknown): Record<string, string> => {
   const out: Record<string, string> = {};

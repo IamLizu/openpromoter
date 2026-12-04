@@ -20,7 +20,7 @@ export async function monthlyUsage(workspaceId: string, back = 0) {
   const start = monthStart(back);
   // plan limits are in USD: each program's sales in its own currency, then into USD
   const rows = await db()
-    .select({ currency: program.currency, n: sql<number>`coalesce(sum(${baseSale}),0)::float8` })
+    .select({ currency: program.currency, n: sql<number>`coalesce(sum(${baseSale}),0)` })
     .from(commission)
     .innerJoin(program, eq(program.id, commission.programId))
     .where(

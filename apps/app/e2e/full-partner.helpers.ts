@@ -222,15 +222,15 @@ export async function seedPayoutConnection(programId: string, provider: "paypal"
       : { token: "qa-fake-token", profileId: "1", sandbox: true };
   const body = Buffer.concat([c.update(JSON.stringify(secret), "utf8"), c.final()]);
   const enc = [iv, c.getAuthTag(), body].map((b) => b.toString("base64url")).join(".");
-  const { default: postgres } = await import("postgres");
-  const sql = postgres(env.DATABASE_URL!);
-  try {
-    const [p] = await sql`select workspace_id from program where id = ${programId}`;
-    await sql`insert into billing_connection (id, workspace_id, provider, mode, secret_enc, created_at)
-      values (${`bcn_qa_${provider}_${Date.now()}`}, ${p!.workspace_id}, ${provider}, 'api_key', ${enc}, now())
-      on conflict (workspace_id, provider) do update set secret_enc = excluded.secret_enc`;
-    await sql`update program set payout_methods = (select array(select distinct unnest(payout_methods || array[${provider}]::text[]))) where id = ${programId}`;
-  } finally {
-    await sql.end();
-  }
+  const { db: sql } = await import("./d1");
+  const [p] = await sql`select workspace_id from program where id = ${programId}`;
+  await sql`insert into billing_connection (id, workspace_id, provider, mode, secret_enc, created_at)
+    values (${`bcn_qa_${provider}_${Date.now()}`}, ${p!.workspace_id}, ${provider}, 'api_key', ${enc}, ${Date.now()})
+    on conflict (workspace_id, provider) do update set secret_enc = excluded.secret_enc`;
+  // payout_methods is a JSON array: add the provider once
+  await sql`update program set payout_methods = (
+      select json_group_array(value) from (
+        select value from json_each(program.payout_methods) union select ${provider}
+      )
+    ) where id = ${programId}`;
 }

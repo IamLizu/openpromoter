@@ -1,6 +1,7 @@
 import { program, resource, workspace } from "@openpromoter/db";
 import { eq } from "drizzle-orm";
 import { describe, expect, it, vi } from "vitest";
+import { putFile, resourceKey } from "@/server/storage";
 
 // Anthropic stand-in: counts calls and reports a fixed token usage
 const models: string[] = [];
@@ -101,6 +102,8 @@ describe("uploaded creatives", () => {
     const f = await fixture();
     const [p] = await db().select().from(program).where(eq(program.id, f.program.id));
     const bytes = Buffer.from("%PDF-1.4 test");
+    // the bytes live in R2 (an in-memory bucket in tests), the row only points at them
+    await putFile(resourceKey(p!.id, "res_file_test"), bytes, "application/pdf");
     await db()
       .insert(resource)
       .values([
@@ -111,7 +114,8 @@ describe("uploaded creatives", () => {
           url: "http://localhost:3000/api/resources/res_file_test",
           fileName: "brand kit.pdf",
           fileType: "application/pdf",
-          fileData: bytes,
+          fileKey: resourceKey(p!.id, "res_file_test"),
+          fileSize: bytes.length,
         },
         { id: "res_link_test", programId: p!.id, title: "Loom", url: "https://loom.test/x" },
       ]);

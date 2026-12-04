@@ -29,30 +29,31 @@ function memoryHit(key: string, limit: number, windowMs: number): RateResult {
   return { ok: b.count <= limit, remaining: Math.max(0, limit - b.count), reset: b.reset };
 }
 
-/** Per process. Correct for one instance; N replicas let N × limit through. */
+/** Per isolate. Only the fallback when D1 is unreachable. */
 export const memoryLimiter: RateLimiter = {
   hit: async (key, limit, windowMs) => memoryHit(key, limit, windowMs),
 };
 
 /**
- * Shared across replicas: one atomic upsert on an UNLOGGED table. Keys are hashed (they contain IPs).
- * Falls back to the in-memory limiter if the database call fails, so a limiter outage never blocks traffic.
+ * Shared by every isolate: one atomic upsert in D1. Keys are hashed (they contain IPs). Falls back to the
+ * in-memory limiter if the database call fails, so a limiter outage never blocks traffic.
  */
-export const postgresLimiter: RateLimiter = {
+export const d1Limiter: RateLimiter = {
   async hit(key, limit, windowMs) {
     try {
-      const [row] = await query<{ count: number; reset_at: string | Date }>(sql`
-        insert into ${rateLimitTable} as r (key, count, reset_at)
-        values (${sha256(`${process.env.ENCRYPTION_KEY ?? "op"}:rl:${key}`)}, 1, now() + ${windowMs}::float8 * interval '1 millisecond')
+      const now = Date.now();
+      const [row] = await query<{ count: number; reset_at: number }>(sql`
+        insert into ${rateLimitTable} (key, count, reset_at)
+        values (${sha256(`${process.env.ENCRYPTION_KEY ?? "op"}:rl:${key}`)}, 1, ${now + windowMs})
         on conflict (key) do update set
-          count = case when r.reset_at <= now() then 1 else r.count + 1 end,
-          reset_at = case when r.reset_at <= now() then excluded.reset_at else r.reset_at end
+          count = case when rate_limit.reset_at <= ${now} then 1 else rate_limit.count + 1 end,
+          reset_at = case when rate_limit.reset_at <= ${now} then excluded.reset_at else rate_limit.reset_at end
         returning count, reset_at`);
       const count = Number(row?.count ?? 1);
       return {
         ok: count <= limit,
         remaining: Math.max(0, limit - count),
-        reset: new Date(row?.reset_at ?? Date.now() + windowMs).getTime(),
+        reset: Number(row?.reset_at ?? now + windowMs),
       };
     } catch (err) {
       console.error(`[ratelimit] falling back to memory: ${(err as Error).message}`);
@@ -61,9 +62,8 @@ export const postgresLimiter: RateLimiter = {
   },
 };
 
-/** RATE_LIMIT_STORE=memory keeps counters in the process (single instance); the default is Postgres. */
-export const limiter = (): RateLimiter =>
-  process.env.RATE_LIMIT_STORE === "memory" ? memoryLimiter : postgresLimiter;
+/** The shared D1 limiter (the in-memory one is only its fallback). */
+export const limiter = (): RateLimiter => d1Limiter;
 
 /** Shared limit (see `limiter`). */
 export const limit = (key: string, max: number, windowMs: number) => limiter().hit(key, max, windowMs);

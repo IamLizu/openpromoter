@@ -1,8 +1,8 @@
 import { partner, referral } from "@openpromoter/db";
-import { and, asc, desc, eq, ilike, or, type SQL, sql } from "drizzle-orm";
+import { and, asc, desc, eq, or, type SQL, sql } from "drizzle-orm";
 import type { Metadata } from "next";
 import { PageHeader } from "@/components/page";
-import { like, listParams, statusIs } from "@/lib/list";
+import { ilike, like, listParams, statusIs } from "@/lib/list";
 import { programCtx } from "@/server/context";
 import { db } from "@/server/db";
 import { CustomersTable } from "./table";
@@ -59,12 +59,12 @@ export default async function CustomersPage({
       .limit(lp.pageSize)
       .offset((lp.page - 1) * lp.pageSize),
     db()
-      .select({ n: sql<number>`count(*)::int` })
+      .select({ n: sql<number>`count(*)` })
       .from(referral)
       .innerJoin(partner, eq(partner.id, referral.partnerId))
       .where(and(...where)),
     db()
-      .select({ s: referral.status, n: sql<number>`count(*)::int` })
+      .select({ s: referral.status, n: sql<number>`count(*)` })
       .from(referral)
       .where(eq(referral.programId, programId))
       .groupBy(referral.status),

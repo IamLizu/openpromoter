@@ -2,7 +2,7 @@ import { commission, partner } from "@openpromoter/db";
 import { Card, CardHeader, EmptyState, StatusBadge } from "@openpromoter/ui";
 import { UserPlus } from "@openpromoter/ui/icons";
 import { and, desc, eq, ne, sql } from "drizzle-orm";
-import { alias } from "drizzle-orm/pg-core";
+import { alias } from "drizzle-orm/sqlite-core";
 import { notFound } from "next/navigation";
 import { CopyField } from "@/components/copy";
 import { PageHeader } from "@/components/page";
@@ -31,7 +31,7 @@ export default async function PortalRecruits({ params }: { params: Promise<{ slu
       .select({
         subId: parent.partnerId,
         // net of refund adjustments booked against each override (refund:<override id>:<key>)
-        amount: sql<number>`coalesce(sum(${baseAmount} + (select coalesce(sum(round(a.amount * coalesce(a.fx_rate, 1))), 0) from ${commission} a where a.program_id = ${commission.programId} and a.source_key like 'refund:' || ${commission.id} || ':%')), 0)::int`,
+        amount: sql<number>`coalesce(sum(${baseAmount} + (select coalesce(sum(round(a.amount * coalesce(a.fx_rate, 1))), 0) from ${commission} a where a.program_id = ${commission.programId} and a.source_key like 'refund:' || ${commission.id} || ':%')), 0)`,
       })
       .from(commission)
       .innerJoin(parent, eq(parent.id, commission.parentId))

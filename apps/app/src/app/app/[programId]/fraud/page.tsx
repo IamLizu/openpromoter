@@ -32,13 +32,13 @@ export default async function FraudPage({ params }: { params: Promise<{ programI
       .limit(200),
     db()
       .select({
-        n: sql<number>`count(*)::int`,
-        sum: sql<number>`coalesce(sum(${baseAmount}),0)::bigint`,
+        n: sql<number>`count(*)`,
+        sum: sql<number>`coalesce(sum(${baseAmount}),0)`,
       })
       .from(commission)
       .where(and(eq(commission.programId, programId), eq(commission.status, "held"))),
     db()
-      .select({ n: sql<number>`count(*)::int` })
+      .select({ n: sql<number>`count(*)` })
       .from(partner)
       .where(and(eq(partner.programId, programId), sql`${partner.riskScore} >= ${prog.fraudHoldScore}`)),
   ]);

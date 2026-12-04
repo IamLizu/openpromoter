@@ -8,7 +8,6 @@ import {
   reportText,
 } from "@openpromoter/emails";
 import { and, eq, like, or } from "drizzle-orm";
-import nodemailer from "nodemailer";
 import { createId } from "@/lib/id";
 import { db } from "./db";
 import { env } from "./env";
@@ -50,8 +49,6 @@ export function envelope(mail: Mail) {
       : undefined,
   };
 }
-
-let transport: ReturnType<typeof nodemailer.createTransport> | null = null;
 
 /**
  * The email with everything secret taken out, kept so an admin can see what was sent. Every link target
@@ -98,12 +95,12 @@ async function logEmail(
 /** Sends and records it in the email log. */
 export async function sendMail(mail: Mail): Promise<{ delivered: boolean }> {
   // reserved names (RFC 2606/6761) never receive mail: sending would only bounce and hurt our sender score.
-  // The demo and seed data live there. Production only: local test runs read these from Mailpit.
+  // The demo and seed data live there. Production only: local runs only log them.
   if (process.env.NODE_ENV === "production" && /\.(test|example|invalid|localhost)$/i.test(mail.to.trim())) {
     await logEmail(mail, "not_sent", null, "Reserved address, never delivered");
     return { delivered: false };
   }
-  // an address that hard-bounced or marked us as spam never gets another email: repeats are what get SES paused
+  // an address that hard-bounced or marked us as spam never gets another email: repeats hurt the sender score
   if (await blocked(mail.to, mail.account)) {
     await logEmail(mail, "not_sent", null, "Address bounced or complained before");
     return { delivered: false };
@@ -118,7 +115,7 @@ export async function sendMail(mail: Mail): Promise<{ delivered: boolean }> {
   }
 }
 
-/** True when SES reported a permanent bounce or a spam complaint for this address (ses-events.ts). */
+/** True when the log holds a permanent bounce or a spam complaint for this address. */
 async function blocked(to: string, account = false) {
   const [row] = await db()
     .select({ id: emailLog.id })
@@ -137,7 +134,7 @@ async function blocked(to: string, account = false) {
   return !!row;
 }
 
-/** Sends through Resend when RESEND_API_KEY is set, SMTP when SMTP_URL is set, else logs (dev). */
+/** Sends through Resend (HTTP, works on Workers) when RESEND_API_KEY is set, else logs (dev). */
 async function deliver(mail: Mail): Promise<{ delivered: boolean; messageId?: string | null }> {
   const { from, replyTo, headers } = envelope(mail);
   if (env.RESEND_API_KEY) {
@@ -157,22 +154,8 @@ async function deliver(mail: Mail): Promise<{ delivered: boolean; messageId?: st
     if (!res.ok) throw new Error(`Resend error ${res.status}`);
     return { delivered: true, messageId: ((await res.json().catch(() => ({}))) as { id?: string }).id };
   }
-  if (env.SMTP_URL) {
-    transport ??= nodemailer.createTransport(env.SMTP_URL);
-    const info = await transport.sendMail({
-      from,
-      to: mail.to,
-      subject: mail.subject,
-      html: mail.html,
-      text: mail.text,
-      replyTo,
-      headers,
-    });
-    // Amazon SES answers "250 Ok <message id>"; its delivery and bounce notices carry the same id
-    return { delivered: true, messageId: /^250 Ok (\S+)/.exec(info.response ?? "")?.[1] ?? info.messageId };
-  }
   // ponytail: no mail transport configured, log the subject only (never the body, it may hold tokens)
-  console.info(`[email] not sent (no SMTP_URL or RESEND_API_KEY): "${mail.subject}"`);
+  console.info(`[email] not sent (no RESEND_API_KEY): "${mail.subject}"`);
   return { delivered: false };
 }
 

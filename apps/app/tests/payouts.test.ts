@@ -3,8 +3,9 @@ import { eq } from "drizzle-orm";
 import { describe, expect, it } from "vitest";
 import { createId } from "@/lib/id";
 import { db } from "@/server/db";
+import { reverseFor } from "@/server/ingest";
 import { balances, matureCommissions, payableBalances } from "@/server/ledger";
-import { approvePayouts, createPayoutBatch, markPaid, payoutsCsv } from "@/server/payouts";
+import { approvePayouts, createPayoutBatch, markPaid, payoutsCsv, reconcilePayouts } from "@/server/payouts";
 import { addPartner, fixture } from "./helpers";
 
 async function withCommissions(
@@ -91,6 +92,41 @@ describe("payout ledger", () => {
     expect(
       (await db().select().from(commission).where(eq(commission.partnerId, f.partner.id)))[0]?.payoutId,
     ).toBeNull();
+  });
+
+  it("an approval cut off half-way is never paid and is released for a fresh approval", async () => {
+    const f = await withCommissions([6000], "approved");
+    const [po] = await createPayoutBatch(f.program.id, { type: "system", id: null });
+    // the Worker stopped after the claim and the commission lock, before amount and invoice number were set
+    const at = new Date(Date.now() - 11 * 60_000);
+    await db()
+      .update(payout)
+      .set({ status: "processing", approvedBy: f.user.id, approvedAt: at })
+      .where(eq(payout.id, po!.id));
+    await db().update(commission).set({ payoutId: po!.id }).where(eq(commission.partnerId, f.partner.id));
+    await expect(markPaid(f.program.id, po!.id, user(f.user.id), "ref")).rejects.toThrow(/did not finish/);
+    await reconcilePayouts();
+    const [back] = await db().select().from(payout).where(eq(payout.id, po!.id));
+    expect(back).toMatchObject({ status: "awaiting_approval", approvedAt: null });
+    const [c] = await db().select().from(commission).where(eq(commission.partnerId, f.partner.id));
+    expect(c).toMatchObject({ status: "approved", payoutId: null });
+    // approving again pays it exactly once
+    const res = await approvePayouts(f.program.id, [po!.id], user(f.user.id));
+    expect(res[0]?.status).toBe("processing");
+    await markPaid(f.program.id, po!.id, user(f.user.id), "ref");
+    const [paid] = await db().select().from(payout).where(eq(payout.id, po!.id));
+    expect(paid).toMatchObject({ status: "paid", amount: 6000 });
+  });
+
+  it("a refund that races an approval claws back instead of reversing a locked commission", async () => {
+    const f = await withCommissions([6000], "approved");
+    const [snapshot] = await db().select().from(commission).where(eq(commission.partnerId, f.partner.id));
+    // the approval locked the commission after the refund handler read it
+    await db().update(commission).set({ payoutId: "po_x" }).where(eq(commission.id, snapshot!.id));
+    await reverseFor(db(), snapshot!, 10_000, 10_000, "re_1", "refund");
+    const rows = await db().select().from(commission).where(eq(commission.partnerId, f.partner.id));
+    expect(rows.find((r) => r.id === snapshot!.id)).toMatchObject({ status: "approved", payoutId: "po_x" });
+    expect(rows.find((r) => r.kind === "adjustment")?.amount).toBe(-6000);
   });
 
   it("exports CSV with escaping", () => {

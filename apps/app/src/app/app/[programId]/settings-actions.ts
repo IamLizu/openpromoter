@@ -1,6 +1,5 @@
 "use server";
 
-import { resolveCname } from "node:dns/promises";
 import {
   apiKey,
   billingConnection,
@@ -41,14 +40,16 @@ import {
   removeHostname,
 } from "@/server/custom-hostnames";
 import { db } from "@/server/db";
+import { resolveCname } from "@/server/dns";
 import { sendNotice } from "@/server/email";
 import { env, isHosted } from "@/server/env";
-import { EVENT_TYPES, privateWebhooksAllowed } from "@/server/events";
+import { EVENT_TYPES } from "@/server/events";
 import { rebaseProgram } from "@/server/fx";
 import { enqueue } from "@/server/jobs";
 import { assertFounderVerified } from "@/server/partners";
 import { limit } from "@/server/ratelimit";
 import { createProgramFromUrl } from "@/server/setup";
+import { deletePrefix } from "@/server/storage";
 import { connectStripeKey, importStripe, setWebhookSecret } from "@/server/stripe-service";
 
 const rv = (programId: string, p = "/settings") => revalidatePath(`/app/${programId}${p}`, "layout");
@@ -158,7 +159,7 @@ export async function updateProgramAction(programId: string, input: Record<strin
       if (v.commissionType === "fixed")
         await db()
           .update(partner)
-          .set({ commissionOverride: sql`round(${partner.commissionOverride} * ${scale}::float8)` })
+          .set({ commissionOverride: sql`round(${partner.commissionOverride} * ${scale})` })
           .where(and(eq(partner.programId, programId), isNotNull(partner.commissionOverride)));
       const products = ctx.program.productRates.map((r) =>
         r.type === "fixed" ? { ...r, value: Math.round(r.value * scale) } : r,
@@ -506,28 +507,6 @@ export async function importStripeAction(programId: string) {
   }, "Import finished");
 }
 
-export async function connectProviderAction(
-  programId: string,
-  provider: "paddle" | "lemonsqueezy" | "polar" | "chargebee" | "dodo",
-  webhookSecret: string,
-  sandbox = false,
-) {
-  return safe(async () => {
-    const ctx = await actionCtx(programId, "developer.write");
-    await setWebhookSecret(
-      ctx.program.workspaceId,
-      z.enum(["paddle", "lemonsqueezy", "polar", "chargebee", "dodo"]).parse(provider),
-      z.string().min(8).max(300).parse(webhookSecret.trim()),
-      ctx.actor,
-      null,
-      // Lemon Squeezy flags test mode on every payload; the others need the Sandbox switch
-      provider === "lemonsqueezy" ? true : !z.boolean().parse(sandbox),
-    );
-    rv(programId);
-    return true;
-  }, "Connected");
-}
-
 export async function connectPayoutProviderAction(
   programId: string,
   provider: "paypal" | "wise",
@@ -622,10 +601,7 @@ async function verifyPayoutCredentials(
     throw new Error("That profile ID isn't on this Wise account.");
 }
 
-export async function disconnectAction(
-  programId: string,
-  provider: "stripe" | "paddle" | "lemonsqueezy" | "polar" | "chargebee" | "dodo" | "paypal" | "wise",
-) {
+export async function disconnectAction(programId: string, provider: "stripe" | "paypal" | "wise") {
   return safe(async () => {
     const ctx = await actionCtx(programId, "billing.write");
     await db()
@@ -660,8 +636,7 @@ export async function createEndpointAction(
         events: z.array(z.enum([...EVENT_TYPES, "*"])).min(1),
       })
       .parse(input);
-    if (!privateWebhooksAllowed()) await assertPublicUrl(v.url);
-    else if (!/^https?:\/\//.test(v.url)) throw new Error("Use an http(s) URL");
+    await assertPublicUrl(v.url);
     const secret = `whsec_${randomToken(24)}`;
     await db()
       .insert(webhookEndpoint)
@@ -1074,6 +1049,7 @@ export async function deleteProgramAction(programId: string, confirmName: string
       },
     );
     await db().delete(program).where(eq(program.id, programId));
+    await deletePrefix(`resources/${programId}/`).catch(() => {});
     if (cloudflareOn() && ctx.program.customDomain)
       await removeHostname(ctx.program.customDomain).catch(() => {});
     const next = (await userPrograms(ctx.user.id))[0];

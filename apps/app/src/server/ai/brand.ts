@@ -1,5 +1,5 @@
-import { lookup } from "node:dns/promises";
-import { isIP } from "node:net";
+import { isIP } from "@/lib/ip";
+import { lookupAll } from "../dns";
 import { isPrivateAddress, safeFetch } from "../safe-fetch";
 
 export interface SiteFacts {
@@ -15,7 +15,7 @@ export interface SiteFacts {
 
 /**
  * Blocks URLs that resolve to private networks (SSRF) when they are saved. Self-hosters can use localhost in dev.
- * Fetches themselves go through safeFetch, which re-checks at connect time (DNS rebinding) and on redirects.
+ * Fetches themselves go through safeFetch, which re-checks every hop and redirect.
  */
 export async function assertPublicUrl(raw: string): Promise<URL> {
   const u = new URL(raw);
@@ -23,7 +23,7 @@ export async function assertPublicUrl(raw: string): Promise<URL> {
   if (process.env.NODE_ENV !== "production" && (u.hostname === "localhost" || u.hostname === "127.0.0.1"))
     return u;
   const host = u.hostname.replace(/^\[|\]$/g, "");
-  const ips = isIP(host) ? [host] : (await lookup(host, { all: true })).map((a) => a.address);
+  const ips = isIP(host) ? [host] : await lookupAll(host);
   if (ips.length === 0 || ips.some(isPrivateAddress)) throw new Error("That address is on a private network");
   return u;
 }

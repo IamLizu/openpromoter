@@ -28,9 +28,8 @@ body:
     attributes:
       label: Where you run it
       options:
-        - OpenPromoter Cloud
-        - Self-hosted with docker compose
-        - Self-hosted another way
+        - Deployed to Cloudflare Workers (wrangler deploy)
+        - Local development (next dev / wrangler preview)
     validations:
       required: true
   - type: input

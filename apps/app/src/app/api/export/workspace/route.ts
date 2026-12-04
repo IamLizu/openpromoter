@@ -10,11 +10,11 @@ import {
   referral,
   user,
 } from "@openpromoter/db";
-import { and, eq, inArray } from "drizzle-orm";
-import type { PgColumn, PgTable } from "drizzle-orm/pg-core";
+import { and, eq } from "drizzle-orm";
+import type { SQLiteColumn, SQLiteTable } from "drizzle-orm/sqlite-core";
 import { AccessError, requireWorkspace } from "@/server/access";
 import { currentUser } from "@/server/context";
-import { db } from "@/server/db";
+import { db, inList } from "@/server/db";
 import { jsonStream, keyset } from "@/server/exports";
 
 /** Full data export for a workspace (owners only): take your data and leave, no form to fill. */
@@ -30,9 +30,9 @@ export async function GET(req: Request) {
   const programs = await db().select().from(program).where(eq(program.workspaceId, wsId));
   const ids = programs.map((p) => p.id).concat("none");
   // streamed table by table, 5,000 rows at a time: a 1M-row workspace never sits in memory as one string
-  const pages = <T extends { createdAt: PgColumn; id: PgColumn }>(
-    t: T & PgTable,
-    programCol: PgColumn,
+  const pages = <T extends { createdAt: SQLiteColumn; id: SQLiteColumn }>(
+    t: T & SQLiteTable,
+    programCol: SQLiteColumn,
     cap = Infinity,
   ) =>
     async function* () {
@@ -42,8 +42,8 @@ export async function GET(req: Request) {
         (after, order, size) =>
           db()
             .select()
-            .from(t as PgTable)
-            .where(and(inArray(programCol, ids), after))
+            .from(t as SQLiteTable)
+            .where(and(inList(programCol, ids), after))
             .orderBy(...order)
             .limit(size) as Promise<Record<string, unknown>[]>,
         (r) => r as { createdAt: Date; id: string },

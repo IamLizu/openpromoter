@@ -91,7 +91,7 @@ These rules were set for OpenPromoter in November 2026.
   Menu icons have no tile or border and each one names its item (brand marks for integrations).
 - **Website pages are white** with cool blue-leaning greys. The app keeps its warm greys.
 - **Brand logos** only to show an integration or a share target, monochrome, from Simple Icons (CC0)
-  or Phosphor (MIT). Polar and Chargebee come from their own brand kits: Polar in plain black or white, Chargebee in its own orange, as their guides ask. A brand with no permitted mark (Slack) is set as text.
+  or Phosphor (MIT). A brand with no permitted mark (Slack) is set as text.
   Never a competitor's logo.
 - **App buttons are ink** (black, white in dark mode). Blue in the app is for data, links and the
   current selection. The partner portal uses the founder's brand colour instead.

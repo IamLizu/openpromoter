@@ -56,9 +56,9 @@ If the program gives referred customers a discount, pass its Stripe coupon id fr
 ...stripeCheckoutParams(readReferralCookie(request.headers.get("cookie")), { coupon: process.env.OPENPROMOTER_COUPON }),
 ```
 
-## 4. Other billing (Paddle, Lemon Squeezy, Polar)
+## 4. Billing other than Stripe
 
-Pass `op_click` (from `window.openpromoter.clickId`) as checkout custom data: Paddle `customData`, Lemon Squeezy `checkout[custom][op_click]`, Polar checkout `metadata`. For anything else, call `op.conversions.create(...)` after each successful payment.
+This deployment connects to Stripe only. For any other billing system, call `op.conversions.create(...)` after each successful payment (and report refunds the same way), passing `op_click` from `window.openpromoter.clickId` or the customer's email.
 
 ## Environment variables to add
 

@@ -1,6 +1,6 @@
 import { PROGRAM_CATEGORIES, type ProgramCategory, partner, program } from "@openpromoter/db";
-import { and, desc, eq, inArray, type SQL } from "drizzle-orm";
-import { db } from "./db";
+import { and, desc, eq, type SQL } from "drizzle-orm";
+import { db, inList } from "./db";
 import { applyToProgram } from "./partners";
 
 export interface MarketplaceFilters {
@@ -36,7 +36,7 @@ export async function listMarketplace(f: MarketplaceFilters = {}, userId?: strin
       .where(
         and(
           eq(partner.userId, userId),
-          inArray(
+          inList(
             partner.programId,
             rows.map((r) => r.id),
           ),

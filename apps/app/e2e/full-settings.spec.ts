@@ -23,7 +23,7 @@ import {
 
 /**
  * Authentication, account, team and every settings screen, end to end against a running dev server.
- * Each run creates its own founders (@e2e.test); mail is read from Mailpit (SMTP_URL=smtp://localhost:1025).
+ * Each run creates its own founders (@e2e.test); steps that read email links need MAILPIT_URL (see mailLink).
  *   E2E_BASE_URL=http://localhost:3000 npx playwright test e2e/full-settings.spec.ts
  */
 test.setTimeout(180_000);
@@ -483,7 +483,9 @@ test.describe("settings", () => {
       `select id, answers from partner where email = 'apply-${id}@e2e.test' and program_id = '${programId}'`,
     );
     expect(pt, "application stored").toBeTruthy();
-    expect(Object.values(pt!.answers)).toContain("Weekly newsletter to 12k founders");
+    // JSON columns come back from D1 as text
+    const answers = typeof pt!.answers === "string" ? JSON.parse(pt!.answers) : pt!.answers;
+    expect(Object.values(answers)).toContain("Weekly newsletter to 12k founders");
     await f.page.goto(`${programUrl}/partners/${pt!.id}`);
     await expect(f.page.getByText("Weekly newsletter to 12k founders")).toBeVisible();
     await expect(f.page.getByText("How will you promote us?")).toBeVisible();
@@ -669,32 +671,6 @@ test.describe("settings", () => {
     await toast(page, "Test data deleted");
     await ctx.close();
   });
-
-  for (const p of ["paddle", "lemonsqueezy", "polar", "chargebee"] as const) {
-    test(`integrations: ${p} secret validation, save, disconnect`, async ({ browser }) => {
-      const { ctx, page } = await asFounder(browser, `int-${p}`);
-      page.on("dialog", (d) => d.accept());
-      await page.goto(`${programUrl}/settings/integrations`);
-      const input = page.getByLabel(`${p} webhook secret`);
-      const card = page
-        .locator("div", { has: input })
-        .filter({ has: page.getByRole("button", { name: "Save" }) })
-        .last();
-      await input.fill("short");
-      await card.getByRole("button", { name: "Save" }).click();
-      await toast(page, /invalid/i);
-      await input.fill(p === "chargebee" ? "e2euser:e2e-password-long" : `secret_${p}_${id}_e2e`);
-      await card.getByRole("button", { name: "Save" }).click();
-      await toast(page, "Connected");
-      await page.reload();
-      await expect(card.getByRole("button", { name: "Disconnect" })).toBeVisible();
-      await card.getByRole("button", { name: "Disconnect" }).click();
-      await toast(page, "Disconnected");
-      await page.reload();
-      await expect(card.getByRole("button", { name: "Disconnect" })).toHaveCount(0);
-      await ctx.close();
-    });
-  }
 
   test("integrations: PayPal rejects garbage credentials cleanly", async ({ browser }) => {
     const { ctx, page } = await asFounder(browser, "int-paypal");
@@ -1293,8 +1269,8 @@ test.describe("account", () => {
   test("delete account: the sole owner's workspace is not left live with no owner", async () => {
     const prg = acctProgram.split("/").pop()!;
     const rows = sql<{ members: number; programs: number }>(
-      `select (select count(*)::int from member m where m.workspace_id = p.workspace_id) as members,
-              (select count(*)::int from program x where x.workspace_id = p.workspace_id) as programs
+      `select (select count(*) from member m where m.workspace_id = p.workspace_id) as members,
+              (select count(*) from program x where x.workspace_id = p.workspace_id) as programs
          from program p where p.id = '${prg}'`,
     );
     // either the workspace went with its only owner, or someone still owns it

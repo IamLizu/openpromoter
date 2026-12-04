@@ -1,8 +1,8 @@
 import { auditLog, commission, partner, payout, referral } from "@openpromoter/db";
-import { and, desc, eq, gte, ilike, lt, or, type SQL, sql } from "drizzle-orm";
+import { and, desc, eq, gte, lt, or, type SQL, sql } from "drizzle-orm";
 import { decrypt } from "@/lib/crypto";
 import { csvResponse, toCsv } from "@/lib/csv";
-import { like, listParams, statusIs } from "@/lib/list";
+import { ilike, like, listParams, statusIs } from "@/lib/list";
 import { toMajor } from "@/lib/money";
 import { nec1099Threshold } from "@/lib/tax";
 import { AccessError, requireProgram } from "@/server/access";
@@ -240,7 +240,7 @@ export async function GET(req: Request, { params }: { params: Promise<{ kind: st
       const year = Number(url.searchParams.get("year")) || new Date().getUTCFullYear() - 1;
       const full = url.searchParams.get("tin") === "full";
       const rows = await db()
-        .select({ pt: partner, total: sql<number>`sum(${payout.amount})::bigint` })
+        .select({ pt: partner, total: sql<number>`sum(${payout.amount})` })
         .from(payout)
         .innerJoin(partner, eq(partner.id, payout.partnerId))
         .where(

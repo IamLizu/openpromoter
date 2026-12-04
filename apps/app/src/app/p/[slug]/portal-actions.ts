@@ -30,7 +30,7 @@ import { partnerOnboardingLink } from "@/server/stripe-service";
 export async function applyAction(slug: string, input: Record<string, string>) {
   return safe(async () => {
     const h = await headers();
-    // shared limiter (Postgres) and the trusted-hop client IP, so replicas agree and the header can't be spoofed
+    // shared limiter (D1) and the Cloudflare client IP (cf-connecting-ip), so replicas agree and the header can't be spoofed
     const ip = clientIp({ headers: h }) ?? "unknown";
     if (!(await limit(`apply:${ip}`, 10, 3_600_000)).ok)
       throw new Error("Too many applications from this network. Try again later.");

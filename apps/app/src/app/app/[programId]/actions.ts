@@ -1,11 +1,12 @@
 "use server";
 
 import { partner, partnerGroup, payout, savedView, user } from "@openpromoter/db";
-import { and, eq, ilike, inArray, or } from "drizzle-orm";
+import { and, eq, inArray, or } from "drizzle-orm";
 import { revalidatePath } from "next/cache";
 import { headers } from "next/headers";
 import { z } from "zod";
 import { createId } from "@/lib/id";
+import { ilike } from "@/lib/list";
 import { formatMoney, percentBp, toMinor } from "@/lib/money";
 import { HTTP_URL } from "@/lib/url";
 import { audit } from "@/server/audit";

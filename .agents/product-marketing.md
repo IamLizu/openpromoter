@@ -4,13 +4,13 @@
 
 ## Product Overview
 **One-liner:** Open-source affiliate and referral program software for SaaS, with 0% fees on payouts.
-**What it does:** Partners get a link or coupon. Every paid sale from them becomes a commission, tracked through Stripe, Paddle, Lemon Squeezy, Polar, Chargebee or Dodo Payments. Risky commissions are held, and the founder approves each payout batch.
+**What it does:** Partners get a link or coupon. Every paid sale from them becomes a commission, tracked through Stripe (or the REST API). Risky commissions are held, and the founder approves each payout batch.
 **Category:** Affiliate software / partner program software (people search "Rewardful alternative", "FirstPromoter alternative", "open source affiliate software").
 **Type:** Open-source SaaS (AGPL-3.0), self-host or Cloud.
 **Pricing:** Self-host free. Cloud Free until partners bring $1k a month, then $29 (to $10k), $79 (to $50k), $199 (to $250k). 0% of payouts on every plan.
 
 ## Target Audience
-**Target companies:** SaaS companies billing through Stripe (also Paddle, Lemon Squeezy, Polar, Chargebee), solo founders to small teams.
+**Target companies:** SaaS companies billing through Stripe, solo founders to small teams.
 **Decision-makers:** Founder or head of growth.
 **Primary use case:** Run an affiliate, referral or agency partner program without paying $49 to $99 a month plus a cut of payouts.
 **Jobs to be done:**
@@ -41,7 +41,7 @@
 | Objection | Response |
 |-----------|----------|
 | Is it as mature as Rewardful? | Show the live demo, the import path and the feature list. Let them try it free. |
-| Self-hosting sounds like work | One `docker compose up`, or use Cloud free. |
+| Self-hosting sounds like work | One `pnpm deploy` to your own Cloudflare account (Workers, D1, R2). |
 | Why AGPL? | Your own copy has no limits. It only stops someone reselling a closed fork. |
 
 **Anti-persona:** Programs paying out more than $250k partner revenue a month who need enterprise contracts today.
@@ -71,5 +71,5 @@ Plain words, direct, founder-to-founder. Follow docs/CONTENT-GUIDELINES.md.
 
 ## Goals
 **Business goal:** First 20 programs connected to Stripe, then paying Cloud plans.
-**Conversion action:** Open the demo, then sign up and connect Stripe (or `docker compose up`).
+**Conversion action:** Open the demo, then sign up and connect Stripe (or deploy to Cloudflare).
 **Current metrics:** GitHub 868 views and 133 unique visitors in 14 days. Google: 9 clicks and 549 impressions in 28 days, average position 55.

@@ -1,10 +1,6 @@
 import { commission } from "@openpromoter/db";
 import { eq } from "drizzle-orm";
 import { describe, expect, it } from "vitest";
-import { normalizeChargebee } from "@/server/billing/chargebee";
-import { normalizeLemonSqueezy } from "@/server/billing/lemonsqueezy";
-import { normalizePaddle } from "@/server/billing/paddle";
-import { normalizePolar } from "@/server/billing/polar";
 import { invoiceFields } from "@/server/billing/stripe";
 import type { BillingEvent } from "@/server/billing/types";
 import { computeCommission, productRateFor, resolvePlan } from "@/server/commission";
@@ -109,55 +105,6 @@ describe("payment events carry price and product ids", () => {
       },
     });
     expect(f).toMatchObject({ priceId: "price_main", productId: "prod_main" });
-  });
-  it("Paddle, Polar, Lemon Squeezy, Chargebee", () => {
-    const paddle = normalizePaddle({
-      event_type: "transaction.completed",
-      data: {
-        id: "txn_1",
-        customer_id: "ctm_1",
-        details: { totals: { subtotal: "5000", discount: "0" } },
-        items: [{ price: { id: "pri_1", product_id: "pro_1" } }],
-      },
-    });
-    expect(paddle.events[0]).toMatchObject({ priceId: "pri_1", productId: "pro_1" });
-
-    const polar = normalizePolar({
-      type: "order.paid",
-      data: { id: "o1", customer_id: "c1", net_amount: 2500, product_id: "p1", product_price_id: "pp1" },
-    });
-    expect(polar.events[0]).toMatchObject({ priceId: "pp1", productId: "p1" });
-
-    const ls = normalizeLemonSqueezy({
-      meta: { event_name: "order_created" },
-      data: {
-        id: "42",
-        attributes: {
-          status: "paid",
-          customer_id: 7,
-          subtotal: 3000,
-          first_order_item: { variant_id: 11, product_id: 22 },
-        },
-      },
-    });
-    expect(ls.events[0]).toMatchObject({ priceId: "11", productId: "22" });
-
-    const cb = normalizeChargebee({
-      id: "ev",
-      event_type: "payment_succeeded",
-      content: {
-        transaction: { id: "t1", amount: 5000, customer_id: "c1" },
-        invoice: {
-          id: "i1",
-          sub_total: 5000,
-          line_items: [
-            { entity_type: "addon_item_price", entity_id: "addon-USD" },
-            { entity_type: "plan_item_price", entity_id: "pro-USD-monthly" },
-          ],
-        },
-      },
-    });
-    expect(cb.events[0]).toMatchObject({ priceId: "pro-USD-monthly" });
   });
 });
 

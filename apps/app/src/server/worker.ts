@@ -444,36 +444,39 @@ async function claim(key: string, every: number) {
     .values({ key: `schedule:${key}`, value: { at: now } })
     .onConflictDoUpdate({
       target: kvStore.key,
-      set: { value: { at: now }, updatedAt: new Date() },
-      setWhere: sql`(${kvStore.value}->>'at')::bigint < ${now - every}`,
+      set: { value: { at: now }, updatedAt: new Date(now) },
+      setWhere: sql`cast(json_extract(${kvStore.value}, '$.at') as integer) < ${now - every}`,
     })
     .returning();
   return rows.length > 0;
 }
 
-let started = false;
+let registered = false;
 
-/** Starts the in-process worker loop (Postgres queue; no Redis). */
-export function startWorker() {
-  if (started || env.RUN_WORKER === "false") return;
-  started = true;
-  registerJobs();
-  let busy = false;
-  const tick = async () => {
-    // one tick at a time per process: a slow tick must not stack up concurrent loops every 5s
-    if (busy) return;
-    busy = true;
-    try {
-      for (const s of SCHEDULE)
-        if (await claim(s.key, s.every))
-          await s.run().catch((e) => console.error(`[schedule] ${s.key}: ${(e as Error).message}`));
-      while ((await runDueJobs(20)) > 0) {}
-    } catch (err) {
-      console.error(`[worker] ${(err as Error).message}`);
-    } finally {
-      busy = false;
+/**
+ * One worker pass, run by the Cron Trigger every minute (worker entry `scheduled` → POST /api/cron):
+ * claims due scheduled tasks (each once per period, through an atomic upsert on kv), then drains the job queue
+ * until it is empty or `budgetMs` is spent, leaving the rest for the next minute.
+ */
+export async function runTick(budgetMs = 45_000): Promise<{ jobs: number; scheduled: string[] }> {
+  if (!registered) {
+    registerJobs();
+    registered = true;
+  }
+  const deadline = Date.now() + budgetMs;
+  const scheduled: string[] = [];
+  for (const s of SCHEDULE) {
+    if (Date.now() > deadline) break;
+    if (await claim(s.key, s.every)) {
+      scheduled.push(s.key);
+      await s.run().catch((e) => console.error(`[schedule] ${s.key}: ${(e as Error).message}`));
     }
-  };
-  setInterval(tick, 5_000).unref();
-  void tick();
+  }
+  let jobs = 0;
+  while (Date.now() < deadline) {
+    const n = await runDueJobs(10);
+    jobs += n;
+    if (n === 0) break;
+  }
+  return { jobs, scheduled };
 }

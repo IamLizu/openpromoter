@@ -1,7 +1,7 @@
 import { click, commission, fraudFlag, partner, program, referral } from "@openpromoter/db";
 import { and, desc, eq, gte, inArray, isNull, like, or, sql } from "drizzle-orm";
 import { createId } from "@/lib/id";
-import { db } from "./db";
+import { db, inList } from "./db";
 import { combineScores, scorePartner, selfRecruited } from "./fraud";
 import { enqueue } from "./jobs";
 
@@ -36,11 +36,11 @@ export async function rescorePartner(partnerId: string) {
     .orderBy(desc(click.createdAt))
     .limit(5000);
   const [paid] = await db()
-    .select({ n: sql<number>`count(*)::int` })
+    .select({ n: sql<number>`count(*)` })
     .from(commission)
     .where(and(eq(commission.partnerId, p.id), eq(commission.kind, "sale"), eq(commission.status, "paid")));
   const [clawed] = await db()
-    .select({ n: sql<number>`count(*)::int` })
+    .select({ n: sql<number>`count(*)` })
     .from(commission)
     .where(
       and(
@@ -63,7 +63,7 @@ export async function rescorePartner(partnerId: string) {
   const shared = [p.paypalEmail, p.wiseEmail].filter((x): x is string => !!x);
   if (shared.length) {
     const [dupe] = await db()
-      .select({ n: sql<number>`count(*)::int` })
+      .select({ n: sql<number>`count(*)` })
       .from(partner)
       .where(
         and(
@@ -145,7 +145,7 @@ export async function rescorePartner(partnerId: string) {
         .set({ status: "held", heldReason: "Sub-partner commission held" })
         .where(
           and(
-            inArray(
+            inList(
               commission.parentId,
               held.map((h) => h.id),
             ),

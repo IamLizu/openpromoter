@@ -5,7 +5,7 @@ import { z } from "zod";
 import { createId } from "@/lib/id";
 import { formatMoney } from "@/lib/money";
 import { type Actor, audit } from "../audit";
-import { db } from "../db";
+import { db, inList } from "../db";
 import { env } from "../env";
 import { programUrl } from "../ref-link";
 import {
@@ -225,7 +225,7 @@ export async function markInvited(prog: Program, ids: string[], actor: Actor) {
     .where(
       and(
         eq(prospect.programId, prog.id),
-        inArray(prospect.id, ids),
+        inList(prospect.id, ids),
         inArray(prospect.status, ["new", "approved"]),
       ),
     )

@@ -35,19 +35,9 @@ export default async function IntegrationsPage({ params }: { params: Promise<{ p
       oauthUrl={stripeOAuthUrl(`${p.workspaceId}:${programId}`)}
       urls={{
         stripe: webhookUrl("stripe", p.workspaceId),
-        paddle: webhookUrl("paddle", p.workspaceId),
-        lemonsqueezy: webhookUrl("lemonsqueezy", p.workspaceId),
-        polar: webhookUrl("polar", p.workspaceId),
-        chargebee: webhookUrl("chargebee", p.workspaceId),
-        dodo: webhookUrl("dodo", p.workspaceId),
       }}
       status={{
         stripe: status("stripe"),
-        paddle: status("paddle"),
-        lemonsqueezy: status("lemonsqueezy"),
-        polar: status("polar"),
-        chargebee: status("chargebee"),
-        dodo: status("dodo"),
         paypal: status("paypal"),
         wise: status("wise"),
       }}

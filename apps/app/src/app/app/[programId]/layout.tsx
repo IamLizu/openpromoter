@@ -27,25 +27,25 @@ export default async function ProgramLayout({
   const [pending, suggestions, payouts, flags, [ws], wall] = await Promise.all([
     count(
       db()
-        .select({ n: sql<number>`count(*)::int` })
+        .select({ n: sql<number>`count(*)` })
         .from(partner)
         .where(and(eq(partner.programId, programId), eq(partner.status, "pending"))),
     ),
     count(
       db()
-        .select({ n: sql<number>`count(*)::int` })
+        .select({ n: sql<number>`count(*)` })
         .from(agentAction)
         .where(and(eq(agentAction.programId, programId), eq(agentAction.status, "suggested"))),
     ),
     count(
       db()
-        .select({ n: sql<number>`count(*)::int` })
+        .select({ n: sql<number>`count(*)` })
         .from(payout)
         .where(and(eq(payout.programId, programId), eq(payout.status, "awaiting_approval"))),
     ),
     count(
       db()
-        .select({ n: sql<number>`count(*)::int` })
+        .select({ n: sql<number>`count(*)` })
         .from(fraudFlag)
         .where(and(eq(fraudFlag.programId, programId), eq(fraudFlag.resolution, "open"))),
     ),

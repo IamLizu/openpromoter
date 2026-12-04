@@ -7,18 +7,26 @@
   </picture>
 </a>
 
-# OpenPromoter
+# OpenPromoter — Cloudflare-native, Stripe-only fork
 
-### Open-source affiliate and referral program software for SaaS
+### Open-source affiliate and referral program software for SaaS, running entirely on Cloudflare
 
 A self-hosted alternative to [Rewardful](https://openpromoter.com/alternatives/rewardful/), [FirstPromoter](https://openpromoter.com/alternatives/firstpromoter/) and [Tolt](https://openpromoter.com/alternatives/tolt/). Track referrals from Stripe, stop affiliate fraud and pay partners with 0% payout fees.
 
-**[Try the live demo, no signup](https://openpromoter.com/demo/)**
+> [!IMPORTANT]
+> **What this fork is.** This repository is a fork of [OpenPromoter](https://github.com/openpromoter/openpromoter) with two goals:
+>
+> 1. **Cloudflare-native.** It runs as a single Cloudflare Worker (Next.js through [OpenNext](https://opennext.js.org/cloudflare)) with **D1** as the database, **R2** (Standard storage class only) for uploaded files, and a **Cron Trigger** for background jobs. No Postgres, Docker, Redis or long-running server.
+> 2. **Stripe-only.** Stripe is the one billing provider. The Paddle, Lemon Squeezy, Polar, Chargebee and Dodo Payments connectors were removed. Other billing systems can still report sales through `POST /api/v1/conversions`.
+>
+> Everything else (tracking, fraud checks, payouts through Stripe Connect, PayPal or Wise, AI features, API, MCP) works as upstream. Links to openpromoter.com describe the upstream project and its hosted Cloud, which are not run by this fork.
+
+**[Try the upstream live demo, no signup](https://openpromoter.com/demo/)**
 
 [Website](https://openpromoter.com) · [Watch the film (1:20)](https://www.youtube.com/watch?v=PUepd2ts-mM) · [Live demo](https://openpromoter.com/demo/) · [Docs](https://openpromoter.com/docs/) · [Self-hosting](https://openpromoter.com/docs/self-hosting/) · [API](https://openpromoter.com/docs/api/) · [Discussions](https://github.com/openpromoter/openpromoter/discussions)
 
 [![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-2442F5)](LICENSE)
-[![Self-host with Docker](https://img.shields.io/badge/self--host-docker%20compose%20up-16171A)](#quick-start)
+[![Deploy to Cloudflare Workers](https://img.shields.io/badge/deploy-Cloudflare%20Workers-F38020)](#deploy-to-cloudflare)
 [![Payout fees: 0%](https://img.shields.io/badge/payout%20fees-0%25-2442F5)](#pricing)
 [![MCP server](https://img.shields.io/badge/MCP-openpromoter--mcp-16171A)](packages/mcp)
 
@@ -44,10 +52,10 @@ Affiliate software for SaaS usually costs $49 to $99 a month, and some tools als
 Use it for an affiliate program with creators, a referral program for your customers or a partner program with agencies. Partners share a link or a coupon. OpenPromoter turns each paid sale into a commission and pays it out.
 
 - **0% of your payouts** on every plan, self-hosted or Cloud.
-- **Every billing system at once:** Stripe, Paddle, Lemon Squeezy, Polar, Chargebee and Dodo Payments.
+- **Built on Stripe:** attribution, refunds, disputes and payouts through Stripe, plus a REST API for anything else.
 - **Fraud checks before money moves:** risky commissions are held for review.
 - **AI with an undo button:** it designs the program and drafts the work. A person approves every payout.
-- **Your data on your server:** one `docker compose up` and Postgres.
+- **Your data on your Cloudflare account:** one Worker, one D1 database and one R2 bucket.
 
 ## Open-source alternative to Rewardful and FirstPromoter
 
@@ -64,46 +72,67 @@ Here is how OpenPromoter compares with the paid affiliate tools most SaaS founde
 
 <sub>List prices from each vendor's pricing page as of November 2026. Sources and full comparisons: [Rewardful](https://openpromoter.com/vs/rewardful/), [FirstPromoter](https://openpromoter.com/vs/firstpromoter/), [Tolt](https://openpromoter.com/vs/tolt/), [Dub Partners](https://openpromoter.com/vs/dub-partners/) and [PartnerStack](https://openpromoter.com/vs/partnerstack/). See every [alternative](https://openpromoter.com/alternatives/).</sub>
 
-Switching is a CSV import of your partners, the customers they referred and their balances. Links that use `?via=`, `?fpr=`, `?ref=`, `?gspk=` or Lemon Squeezy's `?aff=` keep working. Renewals keep paying the same partner and unpaid balances go into the next payout. Partners don't have to change anything. See [switching from another affiliate tool](#switching-from-another-affiliate-tool).
+Switching is a CSV import of your partners, the customers they referred and their balances. Links that use `?via=`, `?fpr=`, `?ref=`, `?gspk=` or `?aff=` keep working. Renewals keep paying the same partner and unpaid balances go into the next payout. Partners don't have to change anything. See [switching from another affiliate tool](#switching-from-another-affiliate-tool).
 
 ## Try the live demo
 
-Open the [live demo](https://openpromoter.com/demo/) to use a working account with sample data. It has the founder dashboard and the partner portal with no sign-up and no card. It rebuilds every day and is read-only.
+Open the upstream [live demo](https://openpromoter.com/demo/) to use a working account with sample data. It has the founder dashboard and the partner portal with no sign-up and no card. It rebuilds every day and is read-only. (It runs the upstream edition, which also lists the billing connectors this fork removed.)
 
-## Quick start
+## Quick start (local)
+
+Requires Node 20.11+ and pnpm 10. Local development runs D1 and R2 through Wrangler's local simulator (state in `apps/app/.wrangler/`); no Cloudflare account is needed.
 
 ```bash
-git clone https://github.com/openpromoter/openpromoter
+git clone <this fork>
 cd openpromoter
-docker compose up
+pnpm install
+cp .env.example apps/app/.env.local      # then set BETTER_AUTH_SECRET and ENCRYPTION_KEY
+pnpm db:migrate:local                    # applies packages/db/migrations to the local D1
+pnpm db:seed                             # optional demo workspace
+pnpm dev                                 # http://localhost:3000
 ```
 
-Open http://localhost:3000 and sign in to the demo workspace with `demo@openpromoter.test` and `openpromoter-demo`. It holds 100,000 clicks, 10,000 conversions and payouts waiting for approval. Emails land in Mailpit at http://localhost:8025.
+Sign in to the demo workspace with `demo@openpromoter.test` and `openpromoter-demo`. Without `RESEND_API_KEY`, emails are logged (subject only), not sent. In `next dev` the background worker is pinged once a minute by the dev server itself.
 
-### Deploy to a server
+## Deploy to Cloudflare
 
-<a href="https://render.com/deploy?repo=https://github.com/openpromoter/openpromoter"><img src="https://render.com/images/deploy-to-render-button.svg" alt="Deploy to Render" height="40"></a>
-<a href="https://railway.com/deploy/openpromoter"><img src="https://railway.com/button.svg" alt="Deploy on Railway" height="40"></a>
+Everything runs in your Cloudflare account. It needs the Workers Paid plan: the compressed Worker is about 3.6 MB, over the Free plan's 3 MB limit, and the background jobs need more CPU time than Free allows.
 
-Render reads [render.yaml](render.yaml) and creates the app and its Postgres database. The Railway button deploys the app with Postgres from a template. On Fly.io or your own VPS, run the [Dockerfile](Dockerfile) with Postgres 16 and set these variables:
+```bash
+cd apps/app
+npx wrangler login
+npx wrangler d1 create openpromoter                                    # copy the database_id into wrangler.jsonc
+npx wrangler r2 bucket create openpromoter-files --storage-class Standard
+pnpm db:migrate:remote                                                  # applies the D1 migrations
+npx wrangler secret put BETTER_AUTH_SECRET                              # 32+ random characters
+npx wrangler secret put ENCRYPTION_KEY                                  # 32+ random characters, keep it forever
+npx wrangler secret put RESEND_API_KEY                                  # email; optional but needed for invites and resets
+pnpm deploy                                                             # opennextjs-cloudflare build && deploy
+```
 
-| Variable | What it is |
-|---|---|
-| `DATABASE_URL` | Postgres connection string |
-| `APP_URL` | The public URL such as `https://affiliates.yourapp.com` |
-| `BETTER_AUTH_SECRET` | A long random string for sessions |
-| `ENCRYPTION_KEY` | A long random string that encrypts provider keys and tax IDs |
-| `SMTP_URL` or `RESEND_API_KEY` | Where email goes, with `EMAIL_FROM` as the sender |
-| `SEED_DEMO` | `false` in production |
+Then set `APP_URL` in `wrangler.jsonc` (`vars`) to the Worker's public URL, add a custom domain to the Worker if you want one, and redeploy.
 
-The container refuses to start on a public URL with the placeholder secrets. Every setting is in [.env.example](.env.example), and the [self-hosting guide](https://openpromoter.com/docs/self-hosting/) walks through Railway, Render and upgrades.
+| Piece | Cloudflare product | Configured in |
+|---|---|---|
+| App, API, tracking, partner portal | Workers (Next.js via OpenNext) | `apps/app/wrangler.jsonc`, `apps/app/open-next.config.ts` |
+| Database | D1, binding `DB` | `packages/db/migrations` (`wrangler d1 migrations apply`) |
+| Uploaded creatives | R2, binding `FILES`, Standard storage class only | `apps/app/src/server/storage.ts` |
+| Job queue, schedules, payouts, housekeeping | Cron Trigger every minute → `/api/cron` | `apps/app/worker.ts` |
+| Captcha (optional) | Turnstile | `TURNSTILE_SITE_KEY` / `TURNSTILE_SECRET_KEY` |
+| Custom domains (optional) | Cloudflare for SaaS | `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ZONE_ID` |
 
-**Upgrading:** outgoing webhooks now go to public addresses only. If your webhook endpoints are on a private network (`localhost`, `10.x`, `192.168.x`, a Docker service name), set `ALLOW_PRIVATE_WEBHOOKS=true` or they will fail after the upgrade.
+R2 objects are always written with the Standard storage class. Do not add lifecycle rules that move objects to Infrequent Access: partners download creatives at any time, and Infrequent Access bills per retrieval with a 30-day minimum.
+
+Secrets go in with `wrangler secret put`, never in `wrangler.jsonc`. Every setting is described in [.env.example](.env.example). The Worker refuses to serve a public `APP_URL` while `BETTER_AUTH_SECRET` or `ENCRYPTION_KEY` is missing, short or a placeholder.
+
+**Limits to know:** D1 runs one writer per database and a statement can bind at most 100 values (the app batches through JSON for bulk work). D1 has no interactive transactions, so multi-step writes are written to be idempotent and compensate on failure (see the note in `apps/app/src/server/db.ts`). Outgoing webhooks always go to public addresses only.
+
+**Coming from upstream (Postgres):** there is no automatic data migration. Export with the CSV exports or the workspace export, or move tables yourself; timestamps are stored as epoch milliseconds and JSON as text in D1.
 
 ## How it works
 
 1. **Paste your website.** OpenPromoter pulls your logo, color and copy to brand the partner portal.
-2. **Connect Stripe** with a restricted key, or OAuth on Cloud. It imports products, customers and subscriptions and registers the webhook.
+2. **Connect Stripe** with a restricted key, or Stripe Connect OAuth in hosted mode. It imports products, customers and subscriptions and registers the webhook.
 3. **Accept the AI-designed program.** Rate, duration, cookie window, customer discount, tiers and payout rules each come with a short reason.
 4. **Install the tracking script.** Add one script tag, use the npm SDK or paste one prompt into any coding agent.
 5. **Invite partners.** The recruiter has already ranked your happiest paying customers.
@@ -143,7 +172,7 @@ Read more: [partner portal](https://openpromoter.com/features/partner-portal/).
 ### Switching from another affiliate tool
 
 - Import three CSV files in Settings > Import: partners, the customers they referred and their balances.
-- Partners keep their codes exactly as exported. Old `?via=`, `?fpr=`, `?ref=`, `?gspk=` and Lemon Squeezy's `?aff=` links keep working.
+- Partners keep their codes exactly as exported. Old `?via=`, `?fpr=`, `?ref=`, `?gspk=` and `?aff=` links keep working.
 - Each customer stays with the partner who brought them. Renewals keep paying that partner and a one-time commission is never paid twice.
 - Files that name partners only by the old tool's ID still match. Tolt exports work this way.
 - Unpaid balances join the next payout. Totals already paid count toward each partner's lifetime earnings.
@@ -201,22 +230,12 @@ Read more: [AI Autopilot](https://openpromoter.com/features/ai-autopilot/).
 | Billing | Payouts | Tracking | Alerts |
 |---|---|---|---|
 | [Stripe](https://openpromoter.com/integrations/stripe/) | Stripe Connect Express | Script tag (`op.js`) | Slack |
-| [Paddle](https://openpromoter.com/integrations/paddle/) | PayPal Payouts | TypeScript SDK | Discord |
-| [Lemon Squeezy](https://openpromoter.com/integrations/lemon-squeezy/) | Wise | REST API | Signed webhooks |
-| [Polar](https://openpromoter.com/integrations/polar/) | CSV export | Stripe metadata | Email reports |
-| [Chargebee](https://openpromoter.com/integrations/chargebee/) | | Coupon codes | |
-| [Dodo Payments](#dodo-payments) | | | |
+| REST API (`POST /api/v1/conversions`) | PayPal Payouts | TypeScript SDK | Discord |
+| | Wise | REST API | Signed webhooks |
+| | CSV export | Stripe metadata | Email reports (Resend) |
+| | | Coupon codes | |
 
-Any other billing system can report payments through `POST /api/v1/conversions`. Setup guides for each one are on the [integrations page](https://openpromoter.com/integrations/).
-
-### Dodo Payments
-
-1. In Settings > Integrations, copy the Dodo Payments webhook URL.
-2. In the Dodo dashboard (Developer > Webhooks), add an endpoint with that URL and subscribe to `payment.succeeded`, `refund.succeeded`, the `dispute.*` events and the `subscription.*` events.
-3. Paste the endpoint's signing secret (`whsec_...`) into OpenPromoter and save. Dodo's test mode has its own endpoints and secrets, so for a test mode endpoint turn on Sandbox before saving.
-4. Pass the click ID to checkout so the sale finds its partner. With a checkout session, set `metadata: { op_click: window.openpromoter.clickId }`. With a payment link, add `?metadata_op_click=<clickId>`. A partner's coupon code also attributes the sale.
-
-Commissions are calculated on the amount before tax. A full refund reverses the whole commission. Partial refund amounts from Dodo include tax, so a partial refund on a taxed sale reverses slightly more than its pre-tax share. Dodo sends no customer webhook, so a referral starts at the first payment.
+Stripe is the only billing connector in this fork. Any other billing system can report payments through `POST /api/v1/conversions`.
 
 ## For developers and AI agents
 
@@ -242,19 +261,19 @@ Commissions are calculated on the amount before tax. A full refund reverses the 
 
 ## Pricing
 
-**Self-host:** free, with every feature and no limits on partners or revenue.
+**This fork:** free, with every feature and no limits on partners or revenue. You pay Cloudflare for the Worker, D1 and R2 usage on your own account.
 
-**[OpenPromoter Cloud](https://openpromoter.com/pricing/):** free up to $1,000 a month in partner revenue. Above that, plans cost $29, $79 or $199 a month, or 2 months free when you pay yearly ($290, $790 or $1,990), with AI included. No plan takes a percentage of your payouts.
+**Upstream [OpenPromoter Cloud](https://openpromoter.com/pricing/)** is a separate hosted service run by the upstream project. `HOSTED_MODE=true` turns on the same plan billing code (Stripe Billing on your own platform account) if you want to run a hosted edition of this fork yourself.
 
 ## FAQ
 
 ### Is OpenPromoter free?
 
-Yes. Self-hosting is free, with every feature and no limit on partners or revenue. OpenPromoter Cloud is also free until your partners bring in $1,000 a month.
+Yes. This fork is free to run on your own Cloudflare account, with every feature and no limit on partners or revenue.
 
 ### Is there an open-source alternative to Rewardful?
 
-OpenPromoter is one. It tracks Stripe and Paddle sales like Rewardful does and adds Lemon Squeezy, Polar, Chargebee and Dodo Payments. You can import your Rewardful partners, their referred customers and their commissions from CSV files.
+OpenPromoter is one. It tracks Stripe sales like Rewardful does. You can import your Rewardful partners, their referred customers and their commissions from CSV files.
 
 ### How do I switch from another affiliate tool?
 
@@ -262,29 +281,29 @@ Export partners, referred customers and balances from Rewardful, FirstPromoter, 
 
 ### Does it work without Stripe?
 
-Yes. Paddle, Lemon Squeezy, Polar, Chargebee and Dodo Payments each connect directly. Any other billing system can send sales to the REST API.
+This fork is built around Stripe. Another billing system can still send sales, refunds and subscriptions to the REST API (`POST /api/v1/conversions`), but there is no direct connector for it.
 
 ### Do I need cookies to track referrals?
 
 No. A cookieless mode is built in, and Stripe sales are credited on the server through checkout and customer metadata. A renewal months later still pays the right partner.
 
-### What do I need to self-host it?
+### What do I need to run it?
 
-A server that runs Docker and a Postgres 16 database. The [self-hosting guide](https://openpromoter.com/docs/self-hosting/) covers Render, Railway and a plain VPS.
+A Cloudflare account on the Workers Paid plan with one D1 database and one R2 bucket. See [Deploy to Cloudflare](#deploy-to-cloudflare).
 
 ## Tech stack
 
-Next.js, React, TypeScript, PostgreSQL with Drizzle ORM, Better Auth, Tailwind CSS and Docker. Architecture notes are in [ARCHITECTURE.md](ARCHITECTURE.md).
+Next.js on Cloudflare Workers (OpenNext), React, TypeScript, Cloudflare D1 with Drizzle ORM, Cloudflare R2, Better Auth and Tailwind CSS. Architecture notes are in [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ## Development
 
 ```bash
 pnpm install
-docker compose up -d postgres mailpit
 cp .env.example apps/app/.env.local
-pnpm db:migrate && pnpm db:seed
-pnpm --filter @openpromoter/app dev   # http://localhost:3000
-pnpm test && pnpm e2e && pnpm lint
+pnpm db:migrate:local && pnpm db:seed
+pnpm dev                                # http://localhost:3000 (local D1 and R2 through Wrangler)
+pnpm test && pnpm lint                  # unit and integration tests run on an in-process SQLite behind the D1 API
+pnpm db:generate                        # after changing packages/db/src/schema.ts: writes a new migration
 ```
 
 ## Contributing
@@ -295,12 +314,12 @@ If OpenPromoter helps you, a star on GitHub helps other founders find it.
 
 ## License
 
-The app and server are [AGPL-3.0](LICENSE). Anyone can use and self-host them for free. If you run a modified version as a service for others, you must publish your changes under AGPL-3.0.
+The app and server are [AGPL-3.0](LICENSE), like upstream. This fork is a modified version: if you run it as a service for others, you must publish your changes under AGPL-3.0.
 
 The pieces you install in your own code or website are [MIT](packages/sdk/LICENSE). They are the SDK, the CLI, the MCP server and the scripts served to your site (`op.js` and `embed.js`).
 
 ## Who builds it
 
-OpenPromoter is built by [Yash Kapoor](https://openpromoter.com/blog/author/yash-kapoor/), founder of [DevDiggers](https://devdiggers.com). DevDiggers also makes a [WooCommerce affiliate plugin](https://devdiggers.com/product/woocommerce-affiliates/) that online stores use to run their own affiliate programs. OpenPromoter brings that experience to SaaS as open source.
+This is a community fork. Upstream OpenPromoter is built by [Yash Kapoor](https://openpromoter.com/blog/author/yash-kapoor/), founder of [DevDiggers](https://devdiggers.com). DevDiggers also makes a [WooCommerce affiliate plugin](https://devdiggers.com/product/woocommerce-affiliates/) that online stores use to run their own affiliate programs. OpenPromoter brings that experience to SaaS as open source.
 
 Follow along on [X](https://x.com/IamYashKapoor), [GitHub](https://github.com/IamYashKapoor) or [LinkedIn](https://www.linkedin.com/in/iamyashkapoor/).

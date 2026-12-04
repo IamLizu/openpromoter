@@ -16,8 +16,8 @@ export default async function PortalLinks({ params }: { params: Promise<{ slug: 
     db()
       .select({
         l: link,
-        clicks: sql<number>`(select count(*) from ${click} where ${click.linkId} = ${sql.raw('"link"."id"')} and ${click.isBot} = false)::int`,
-        customers: sql<number>`(select count(*) from ${referral} r join ${click} c on c.id = r.click_id where c.link_id = ${sql.raw('"link"."id"')} and r.converted_at is not null)::int`,
+        clicks: sql<number>`(select count(*) from ${click} where ${click.linkId} = ${sql.raw('"link"."id"')} and ${click.isBot} = false)`,
+        customers: sql<number>`(select count(*) from ${referral} r join ${click} c on c.id = r.click_id where c.link_id = ${sql.raw('"link"."id"')} and r.converted_at is not null)`,
       })
       .from(link)
       .where(eq(link.partnerId, pt.id))
@@ -27,8 +27,8 @@ export default async function PortalLinks({ params }: { params: Promise<{ slug: 
     // Without this row a partner who shares ?via links sees 0 everywhere on this page.
     db()
       .select({
-        clicks: sql<number>`(select count(*) from ${click} where ${click.partnerId} = ${pt.id} and ${click.linkId} is null and ${click.isBot} = false)::int`,
-        customers: sql<number>`(select count(*) from ${referral} r left join ${click} c on c.id = r.click_id where r.partner_id = ${pt.id} and r.converted_at is not null and c.link_id is null)::int`,
+        clicks: sql<number>`(select count(*) from ${click} where ${click.partnerId} = ${pt.id} and ${click.linkId} is null and ${click.isBot} = false)`,
+        customers: sql<number>`(select count(*) from ${referral} r left join ${click} c on c.id = r.click_id where r.partner_id = ${pt.id} and r.converted_at is not null and c.link_id is null)`,
       })
       .from(partner)
       .where(eq(partner.id, pt.id)),

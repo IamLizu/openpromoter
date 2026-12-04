@@ -2,11 +2,12 @@ import { createHmac } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import type { Browser, BrowserContext, Page } from "@playwright/test";
+import { type Browser, type BrowserContext, type Page, test } from "@playwright/test";
 
 export const PASSWORD = "e2e-password-123";
 export const BASE = process.env.E2E_BASE_URL ?? "http://localhost:3000";
-const MAILPIT = process.env.MAILPIT_URL ?? "http://localhost:8025";
+/** A Mailpit-compatible API that catches the app's mail; unset on Workers (Resend only, no SMTP). */
+const MAILPIT = process.env.MAILPIT_URL;
 
 /* ------------------------------------------------------------------ quality guard */
 
@@ -116,9 +117,19 @@ export async function newFounder(page: Page, name: string, email: string, produc
   return new URL(page.url()).pathname.match(/^\/app\/prg_[^/]+/)![0];
 }
 
-/* ------------------------------------------------------------------ mail (Mailpit catches SMTP in dev) */
+/* ------------------------------------------------------------------ mail */
 
+/**
+ * The link in the latest matching email. This fork sends mail through Resend only (Workers can't speak SMTP),
+ * and the email log keeps a link-free preview by design (email.ts safePreview), so the link can't be read back
+ * from the app. Steps that need it run only when MAILPIT_URL points at a mail catcher's API; otherwise the
+ * test is skipped with that reason.
+ */
 export async function mailLink(to: string, subject: RegExp, pathRe: RegExp, after = 0): Promise<string> {
+  if (!MAILPIT) {
+    test.skip(true, "needs MAILPIT_URL: mail goes through Resend and the email log stores no links");
+    throw new Error("unreachable");
+  }
   for (let i = 0; i < 40; i++) {
     const res = await fetch(`${MAILPIT}/api/v1/search?query=${encodeURIComponent(`to:"${to}"`)}&limit=20`);
     const { messages = [] } = (await res.json()) as {

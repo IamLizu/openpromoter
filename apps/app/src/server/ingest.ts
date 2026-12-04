@@ -12,7 +12,7 @@ import {
   promoCode,
   referral,
 } from "@openpromoter/db";
-import { and, desc, eq, gte, inArray, isNull, like, lt, sql } from "drizzle-orm";
+import { and, desc, eq, gte, inArray, isNull, like, lt, ne, sql } from "drizzle-orm";
 import { createId } from "@/lib/id";
 import { ATTRIBUTION_ORDER, type AttributionHints, hintsFromStripe, pickClick } from "./attribution";
 import type { Attribution, BillingEvent, ParsedWebhook, Provider } from "./billing/types";
@@ -25,7 +25,7 @@ import {
   resolvePlan,
   toMrr,
 } from "./commission";
-import { type AppDb, db, type Tx } from "./db";
+import { type AppDb, db, inList, type Tx } from "./db";
 import { scoreReferral, selfRecruited } from "./fraud";
 import { ecbRates, minorRate, saleRate } from "./fx";
 import { enqueue } from "./jobs";
@@ -42,23 +42,40 @@ export async function ingest(
   provider: Provider,
   parsed: ParsedWebhook,
 ): Promise<{ duplicate: boolean; effects: string[] }> {
-  return db().transaction(async (tx) => {
-    // before marking the event processed: with no program yet the route answers 503 and Stripe retries
-    const programs = await tx.select().from(program).where(eq(program.workspaceId, workspaceId));
-    if (programs.length === 0) return { duplicate: false, effects: ["no program"] };
+  const tx = db();
+  // before marking the event processed: with no program yet the route answers 503 and Stripe retries
+  const programs = await tx.select().from(program).where(eq(program.workspaceId, workspaceId));
+  if (programs.length === 0) return { duplicate: false, effects: ["no program"] };
 
-    const inserted = await tx
-      .insert(processedEvent)
-      .values({ provider, eventId: parsed.eventId, workspaceId, type: parsed.eventType })
-      .onConflictDoNothing()
-      .returning({ id: processedEvent.eventId });
-    if (inserted.length === 0) return { duplicate: true, effects: [] };
+  // the claim: one delivery of this event gets past here (concurrent duplicates find the row)
+  const inserted = await tx
+    .insert(processedEvent)
+    .values({ provider, eventId: parsed.eventId, workspaceId, type: parsed.eventType })
+    .onConflictDoNothing()
+    .returning({ id: processedEvent.eventId });
+  if (inserted.length === 0) return { duplicate: true, effects: [] };
 
+  // D1 has no interactive transactions, so a failure part way leaves the earlier writes in place. Every write
+  // below is idempotent (unique source keys, payment markers, conditional updates), so releasing the claim
+  // and letting Stripe retry the event finishes the job without counting anything twice.
+  try {
     const effects: string[] = [];
     for (const ev of parsed.events)
       effects.push(...(await handle(tx, provider, programs, ev, !parsed.livemode)));
     return { duplicate: false, effects };
-  });
+  } catch (err) {
+    await tx
+      .delete(processedEvent)
+      .where(
+        and(
+          eq(processedEvent.workspaceId, workspaceId),
+          eq(processedEvent.provider, provider),
+          eq(processedEvent.eventId, parsed.eventId),
+        ),
+      )
+      .catch(() => {});
+    throw err;
+  }
 }
 
 async function handle(
@@ -486,6 +503,36 @@ async function handlePayment(
   // ponytail: with no rate known (offline self-host, rare currency) the amount counts 1:1, as before
   const rate = saleRate(ev, prog.currency, await ecbRates(tx));
   const inProgram = Math.round(ev.amount * (rate ?? 1));
+
+  // A payment marker makes the referral's revenue and invoice count move once per payment, however many
+  // events or retries carry it. It keeps the referral as it was before this payment, so a retry computes
+  // the same commission window as the first attempt.
+  const markerKey = { workspaceId: prog.workspaceId, provider: `${provider}:payment`, eventId: ev.paymentId };
+  const before = { prior: r.paidInvoices, firstPaidAt: r.convertedAt?.getTime() ?? null };
+  const [marked] = await tx
+    .insert(processedEvent)
+    .values({ ...markerKey, type: JSON.stringify(before) })
+    .onConflictDoNothing()
+    .returning({ type: processedEvent.type });
+  let snapshot = before;
+  if (!marked) {
+    const [m] = await tx
+      .select({ type: processedEvent.type })
+      .from(processedEvent)
+      .where(
+        and(
+          eq(processedEvent.workspaceId, markerKey.workspaceId),
+          eq(processedEvent.provider, markerKey.provider),
+          eq(processedEvent.eventId, markerKey.eventId),
+        ),
+      );
+    try {
+      snapshot = JSON.parse(m?.type ?? "") as typeof before;
+    } catch {
+      // keep the current state
+    }
+  }
+  const firstPaidAt = snapshot.firstPaidAt == null ? null : new Date(snapshot.firstPaidAt);
   const plan = resolvePlan(prog, group, p.commissionOverride, productRateFor(prog.productRates, ev));
   // a fixed commission is an amount in the program's currency, whatever the customer paid in
   const fixedOther = plan.type !== "percent" && ev.currency.toLowerCase() !== prog.currency.toLowerCase();
@@ -496,24 +543,41 @@ async function handlePayment(
       currency: ev.currency,
       paidAt: ev.paidAt,
       interval: ev.interval,
-      firstPaidAt: r.convertedAt,
-      priorPayments: r.paidInvoices,
+      firstPaidAt,
+      priorPayments: snapshot.prior,
     },
     campaigns,
     p.groupId,
   );
 
-  await tx
-    .update(referral)
-    .set({
-      revenue: sql`${referral.revenue} + ${inProgram}`,
-      paidInvoices: sql`${referral.paidInvoices} + 1`,
-      status: "active",
-      convertedAt: r.convertedAt ?? ev.paidAt,
-      mrr: ev.interval ? toMrr(inProgram, ev.interval, ev.intervalCount) : r.mrr,
-      externalSubscriptionId: r.externalSubscriptionId ?? ev.subscriptionId,
-    })
-    .where(eq(referral.id, r.id));
+  if (marked) {
+    try {
+      await tx
+        .update(referral)
+        .set({
+          revenue: sql`${referral.revenue} + ${inProgram}`,
+          paidInvoices: sql`${referral.paidInvoices} + 1`,
+          status: "active",
+          convertedAt: r.convertedAt ?? ev.paidAt,
+          mrr: ev.interval ? toMrr(inProgram, ev.interval, ev.intervalCount) : r.mrr,
+          externalSubscriptionId: r.externalSubscriptionId ?? ev.subscriptionId,
+        })
+        .where(eq(referral.id, r.id));
+    } catch (err) {
+      // the revenue didn't move: drop the marker so the retry applies it
+      await tx
+        .delete(processedEvent)
+        .where(
+          and(
+            eq(processedEvent.workspaceId, markerKey.workspaceId),
+            eq(processedEvent.provider, markerKey.provider),
+            eq(processedEvent.eventId, markerKey.eventId),
+          ),
+        )
+        .catch(() => {});
+      throw err;
+    }
+  }
 
   if (!result.eligible) return [`no commission: ${result.reason}`];
 
@@ -553,7 +617,20 @@ async function handlePayment(
     })
     .onConflictDoNothing()
     .returning();
-  if (!c) return ["duplicate payment"];
+  if (!c) {
+    // booked before (another event for the same payment, or a retry after a failure part way): finish the
+    // idempotent follow-ups a failed attempt may have missed, without notifying anyone twice
+    const [prev] = await tx
+      .select()
+      .from(commission)
+      .where(and(eq(commission.programId, prog.id), eq(commission.sourceKey, `${provider}:${ev.paymentId}`)));
+    if (prev) {
+      await addChargeAliases(tx, prev, ev.chargeIds.slice(1));
+      await bookOverride(tx, prog, p, r, prev);
+      await replayChargeEvents(tx, provider, programs, [prev.externalChargeId ?? "", ...ev.chargeIds]);
+    }
+    return ["duplicate payment"];
+  }
 
   // keep every charge id so refunds on any of them map back, including links that arrived first
   const early = await tx
@@ -573,13 +650,18 @@ async function handlePayment(
     {
       programId: prog.id,
       partnerId: p.id,
-      trigger: r.paidInvoices === 0 ? "first_sale" : "sale",
+      trigger: snapshot.prior === 0 ? "first_sale" : "sale",
       saleId: c.id,
     },
-    {},
+    { dedupeKey: `campaigns.evaluate:${c.id}` },
     tx,
   );
-  await enqueue("tiers.evaluate", { programId: prog.id, partnerId: p.id }, {}, tx);
+  await enqueue(
+    "tiers.evaluate",
+    { programId: prog.id, partnerId: p.id },
+    { dedupeKey: `tiers.evaluate:${c.id}` },
+    tx,
+  );
   await enqueue(
     "events.emit",
     {
@@ -594,10 +676,10 @@ async function handlePayment(
         status: c.status,
       },
     },
-    {},
+    { dedupeKey: `commission.created:${c.id}` },
     tx,
   );
-  await enqueue("notify.commission", { commissionId: c.id }, {}, tx);
+  await enqueue("notify.commission", { commissionId: c.id }, { dedupeKey: `notify.commission:${c.id}` }, tx);
   const ov = await bookOverride(tx, prog, p, r, c);
   // a refund or dispute that came in before this payment applies now
   const late = await replayChargeEvents(tx, provider, programs, [
@@ -639,7 +721,7 @@ async function replayChargeEvents(tx: Tx, provider: Provider, programs: Program[
       and(
         eq(parkedPayment.workspaceId, programs[0]!.workspaceId),
         eq(parkedPayment.provider, provider),
-        inArray(parkedPayment.customerId, ids),
+        inList(parkedPayment.customerId, ids),
         gte(parkedPayment.createdAt, new Date(Date.now() - PARK_MS)),
       ),
     )
@@ -848,7 +930,7 @@ async function salesForCharge(tx: Tx, provider: Provider, programs: Program[], c
   const sales = await tx
     .select()
     .from(commission)
-    .where(and(inArray(commission.id, [...saleIds]), eq(commission.kind, "sale")));
+    .where(and(inList(commission.id, [...saleIds]), eq(commission.kind, "sale")));
   if (sales.length === 0) return sales;
   // two-tier overrides follow their sale: same refund share, same hold, same reversal
   const overrides = await tx
@@ -874,7 +956,7 @@ export async function holdBounties(tx: Tx | AppDb, saleIds: string[]) {
     .set({ status: "held", heldReason: BOUNTY_HELD, updatedAt: new Date() })
     .where(
       and(
-        inArray(commission.parentId, saleIds),
+        inList(commission.parentId, saleIds),
         eq(commission.kind, "bounty"),
         inArray(commission.status, ["pending", "approved"]),
         isNull(commission.payoutId),
@@ -889,13 +971,13 @@ export async function releaseBounties(tx: Tx | AppDb, saleIds: string[]) {
   await tx
     .update(commission)
     .set({
-      status: sql`case when ${commission.holdUntil} is null or ${commission.holdUntil} <= ${now.toISOString()}::timestamptz then 'approved' else 'pending' end`,
+      status: sql`case when ${commission.holdUntil} is null or ${commission.holdUntil} <= ${now.getTime()} then 'approved' else 'pending' end`,
       heldReason: null,
       updatedAt: now,
     })
     .where(
       and(
-        inArray(commission.parentId, saleIds),
+        inList(commission.parentId, saleIds),
         eq(commission.kind, "bounty"),
         eq(commission.status, "held"),
         eq(commission.heldReason, BOUNTY_HELD),
@@ -931,8 +1013,8 @@ export async function reverseFor(
   const share = refundShare(c.amount, charged, refunded);
   const prior = await tx
     .select({
-      amount: sql<number>`coalesce(sum(${commission.amount}), 0)::int`,
-      sale: sql<number>`coalesce(sum(${commission.saleAmount}), 0)::int`,
+      amount: sql<number>`coalesce(sum(${commission.amount}), 0)`,
+      sale: sql<number>`coalesce(sum(${commission.saleAmount}), 0)`,
     })
     .from(commission)
     .where(and(eq(commission.programId, c.programId), like(commission.sourceKey, `refund:${c.id}:%`)));
@@ -944,31 +1026,53 @@ export async function reverseFor(
     saleAlready;
   if (delta <= 0 && saleDelta <= 0) return null;
 
-  // an override's referral belongs to the sub-partner's sale, which updates it itself
-  if (c.kind !== "override")
+  // the referral's revenue moves only after the commission write that records this refund went in, so a
+  // retry (no transactions on D1) finds the refund booked and never cuts the revenue twice
+  const cutRevenue = async () => {
+    // an override's referral belongs to the sub-partner's sale, which updates it itself
+    if (c.kind === "override") return;
     await tx
       .update(referral)
       .set({
-        revenue: sql`greatest(0, ${referral.revenue} - ${Math.round(Math.max(0, saleDelta) * (c.fxRate ?? 1))})`,
+        revenue: sql`max(0, ${referral.revenue} - ${Math.round(Math.max(0, saleDelta) * (c.fxRate ?? 1))})`,
         ...(refunded >= charged ? { status: "refunded" as const } : {}),
       })
       .where(eq(referral.id, c.referralId ?? ""));
+  };
 
   // locked to a payout being sent counts as paid: the money is on its way, so claw back from the next one
   const unpaid = c.status !== "paid" && c.status !== "reversed" && !c.payoutId;
   if (unpaid && share >= c.amount) {
-    await tx
+    const [won] = await tx
       .update(commission)
       .set({ status: "reversed", heldReason: reason, updatedAt: new Date() })
+      // still unpaid and not locked into a payout at write time: a payout approval that raced this refund has
+      // taken the commission, so it must be clawed back below instead of silently reversed
+      .where(
+        and(
+          eq(commission.id, c.id),
+          ne(commission.status, "reversed"),
+          ne(commission.status, "paid"),
+          isNull(commission.payoutId),
+        ),
+      )
+      .returning({ id: commission.id });
+    if (won) {
+      await tx
+        .update(commission)
+        .set({ status: "reversed", updatedAt: new Date() })
+        .where(and(eq(commission.programId, c.programId), like(commission.sourceKey, `refund:${c.id}:%`)));
+      await cutRevenue();
+      return `reversed ${c.id}`;
+    }
+    const [now] = await tx
+      .select({ status: commission.status })
+      .from(commission)
       .where(eq(commission.id, c.id));
-    await tx
-      .update(commission)
-      .set({ status: "reversed", updatedAt: new Date() })
-      .where(and(eq(commission.programId, c.programId), like(commission.sourceKey, `refund:${c.id}:%`)));
-    return `reversed ${c.id}`;
-  }
-  if (c.status === "reversed") return null;
-  await tx
+    if (!now || now.status === "reversed") return null;
+    // locked or paid in the meantime: book the clawback adjustment below
+  } else if (c.status === "reversed") return null;
+  const [booked] = await tx
     .insert(commission)
     .values({
       id: createId("com"),
@@ -988,7 +1092,10 @@ export async function reverseFor(
       holdUntil: c.holdUntil,
       description: `${reason} (${unpaid ? "before payout" : "clawback after payout"})`,
     })
-    .onConflictDoNothing();
+    .onConflictDoNothing()
+    .returning({ id: commission.id });
+  if (!booked) return null;
+  await cutRevenue();
   return `${unpaid ? "reduced" : "clawback"} ${c.id} by ${delta}`;
 }
 
@@ -1006,7 +1113,7 @@ async function handleRefund(
     const charged = ev.charged > 0 ? ev.charged : (c.chargedAmount ?? c.saleAmount);
     let refunded = ev.refunded;
     if (ev.incremental) {
-      // one refund reported again (Paddle's adjustment.created then .updated) is already in the sum below
+      // one refund reported again is already in the sum below
       const [same] = await tx
         .select({ id: commission.id })
         .from(commission)
@@ -1019,7 +1126,7 @@ async function handleRefund(
       if (same) continue;
       // add the refunds already booked on this commission, scaled from sale units to the charge's units
       const [prior] = await tx
-        .select({ sale: sql<number>`coalesce(sum(${commission.saleAmount}), 0)::int` })
+        .select({ sale: sql<number>`coalesce(sum(${commission.saleAmount}), 0)` })
         .from(commission)
         .where(and(eq(commission.programId, c.programId), like(commission.sourceKey, `refund:${c.id}:%`)));
       refunded += Math.round((-(prior?.sale ?? 0) * charged) / Math.max(c.saleAmount, 1));

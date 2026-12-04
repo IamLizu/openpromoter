@@ -27,6 +27,7 @@ import { demoPlugin } from "./demo";
 import { sendNotice } from "./email";
 import { env } from "./env";
 import { limit } from "./ratelimit";
+import { deletePrefix } from "./storage";
 
 /**
  * Google and GitHub sign-in, each switched on by its two env vars, so self-hosters only see the
@@ -74,13 +75,24 @@ export async function customDomainOrigins(request?: Request): Promise<string[]> 
   return p ? [`https://${host}`] : [];
 }
 
+function lazyDb() {
+  return new Proxy({} as ReturnType<typeof db>, {
+    get(_, key) {
+      const real = db();
+      const v = Reflect.get(real, key, real);
+      return typeof v === "function" ? v.bind(real) : v;
+    },
+  });
+}
+
 export const auth = betterAuth({
   appName: PRODUCT.name,
   baseURL: env.APP_URL,
   trustedOrigins: customDomainOrigins,
   secret: process.env.BETTER_AUTH_SECRET,
-  database: drizzleAdapter(db(), {
-    provider: "pg",
+  // the D1 binding only exists inside a request on Workers, so the adapter resolves it on every use
+  database: drizzleAdapter(lazyDb(), {
+    provider: "sqlite",
     schema: { user, session, account, verification, twoFactor },
   }),
   emailAndPassword: {
@@ -164,13 +176,15 @@ export const auth = betterAuth({
             throw new APIError("BAD_REQUEST", {
               message: "Make another teammate an owner before deleting your account.",
             });
-          const domains = await db()
-            .select({ d: program.customDomain })
+          const progs = await db()
+            .select({ id: program.id, d: program.customDomain })
             .from(program)
-            .where(and(eq(program.workspaceId, ws), isNotNull(program.customDomain)));
+            .where(eq(program.workspaceId, ws));
+          const domains = progs.filter((p) => p.d);
           // stop the paid plan first: if Stripe refuses, the account stays and the error is shown
           await cancelPlan(ws);
           await db().delete(workspace).where(eq(workspace.id, ws));
+          for (const p of progs) await deletePrefix(`resources/${p.id}/`).catch(() => {});
           // same cleanup as deleting one program: free the founder's domain certificate on Cloudflare
           if (cloudflareOn()) for (const { d } of domains) await removeHostname(d!).catch(() => {});
         }
@@ -183,7 +197,7 @@ export const auth = betterAuth({
     enabled: true,
     window: 60,
     max: 30,
-    // shared across replicas (Postgres by default, see ratelimit.ts)
+    // shared across isolates through D1 (see ratelimit.ts)
     customStorage: {
       consume: async (key, rule) => {
         const r = await limit(`auth:${key}`, rule.max, rule.window * 1000);

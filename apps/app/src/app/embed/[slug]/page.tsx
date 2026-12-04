@@ -43,11 +43,11 @@ export default async function EmbedPage({
       .orderBy(asc(link.createdAt), asc(link.id))
       .limit(1),
     db()
-      .select({ n: sql<number>`count(*)::int` })
+      .select({ n: sql<number>`count(*)` })
       .from(click)
       .where(and(eq(click.partnerId, p.id), eq(click.isBot, false))),
     db()
-      .select({ n: sql<number>`count(*) filter (where ${referral.convertedAt} is not null)::int` })
+      .select({ n: sql<number>`count(*) filter (where ${referral.convertedAt} is not null)` })
       .from(referral)
       .where(eq(referral.partnerId, p.id)),
     balances(prog.id, [p.id]),

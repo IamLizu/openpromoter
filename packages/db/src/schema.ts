@@ -1,35 +1,41 @@
 import { sql } from "drizzle-orm";
 import {
-  boolean,
-  customType,
-  date,
-  doublePrecision,
+  type AnySQLiteColumn,
   index,
   integer,
-  jsonb,
-  pgTable,
   primaryKey,
+  real,
+  sqliteTable,
   text,
-  timestamp,
   uniqueIndex,
-} from "drizzle-orm/pg-core";
+} from "drizzle-orm/sqlite-core";
 
-/** Raw file bytes (founder creatives). ponytail: files live in Postgres, move to object storage past a few GB. */
-const bytea = customType<{ data: Buffer; driverData: Buffer }>({ dataType: () => "bytea" });
+/**
+ * Cloudflare D1 (SQLite). Conventions every query relies on:
+ * - timestamps are integer epoch milliseconds (Drizzle maps them to Date); raw SQL compares them with
+ *   millisecond numbers (see `nowMs` in the app's server/db.ts), never with Date objects
+ * - booleans are 0/1 integers, JSON columns are TEXT holding JSON (use json_extract / ->> in raw SQL)
+ * - former Postgres arrays (scopes, events, payout methods) are JSON arrays in TEXT columns
+ */
 
-const ts = (name: string) => timestamp(name, { withTimezone: true, mode: "date" });
-const created = () => ts("created_at").notNull().defaultNow();
-const updated = () => ts("updated_at").notNull().defaultNow();
+/** Epoch milliseconds now, as SQLite computes it (column default). */
+const NOW_MS = sql`(cast(unixepoch('subsec') * 1000 as integer))`;
+const ts = (name: string) => integer(name, { mode: "timestamp_ms" });
+const created = () => ts("created_at").notNull().default(NOW_MS);
+const updated = () => ts("updated_at").notNull().default(NOW_MS);
+const bool = (name: string) => integer(name, { mode: "boolean" });
+const json = <T>(name: string) => text(name, { mode: "json" }).$type<T>();
+const textArray = (name: string) => text(name, { mode: "json" }).$type<string[]>();
 
 /* ------------------------------------------------------------------ auth (Better Auth) */
 
-export const user = pgTable("user", {
+export const user = sqliteTable("user", {
   id: text("id").primaryKey(),
   name: text("name").notNull(),
   email: text("email").notNull().unique(),
-  emailVerified: boolean("email_verified").notNull().default(false),
+  emailVerified: bool("email_verified").notNull().default(false),
   image: text("image"),
-  twoFactorEnabled: boolean("two_factor_enabled").default(false),
+  twoFactorEnabled: bool("two_factor_enabled").default(false),
   /** Set only by a completed password reset: proof of the inbox that a verification link can't give, since
    * anyone can ask for a link to be sent to an address they registered first. Gates WORKSPACE_CREATORS. */
   addressProvenAt: ts("address_proven_at"),
@@ -37,7 +43,7 @@ export const user = pgTable("user", {
   updatedAt: updated(),
 });
 
-export const session = pgTable(
+export const session = sqliteTable(
   "session",
   {
     id: text("id").primaryKey(),
@@ -54,7 +60,7 @@ export const session = pgTable(
   (t) => [index("session_user").on(t.userId)],
 );
 
-export const account = pgTable(
+export const account = sqliteTable(
   "account",
   {
     id: text("id").primaryKey(),
@@ -77,7 +83,7 @@ export const account = pgTable(
   (t) => [index("account_user").on(t.userId), index("account_provider").on(t.providerId, t.accountId)],
 );
 
-export const verification = pgTable(
+export const verification = sqliteTable(
   "verification",
   {
     id: text("id").primaryKey(),
@@ -90,14 +96,14 @@ export const verification = pgTable(
   (t) => [index("verification_identifier").on(t.identifier)],
 );
 
-export const twoFactor = pgTable("two_factor", {
+export const twoFactor = sqliteTable("two_factor", {
   id: text("id").primaryKey(),
   secret: text("secret").notNull(),
   backupCodes: text("backup_codes").notNull(),
   userId: text("user_id")
     .notNull()
     .references(() => user.id, { onDelete: "cascade" }),
-  verified: boolean("verified").default(true),
+  verified: bool("verified").default(true),
   failedVerificationCount: integer("failed_verification_count").default(0),
   lockedUntil: ts("locked_until"),
 });
@@ -106,7 +112,7 @@ export const twoFactor = pgTable("two_factor", {
 
 export type Role = "owner" | "admin" | "finance" | "viewer";
 
-export const workspace = pgTable("workspace", {
+export const workspace = sqliteTable("workspace", {
   id: text("id").primaryKey(),
   name: text("name").notNull(),
   slug: text("slug").notNull().unique(),
@@ -128,7 +134,7 @@ export const workspace = pgTable("workspace", {
   createdAt: created(),
 });
 
-export const member = pgTable(
+export const member = sqliteTable(
   "member",
   {
     workspaceId: text("workspace_id")
@@ -144,7 +150,7 @@ export const member = pgTable(
   (t) => [primaryKey({ columns: [t.workspaceId, t.userId] }), index("member_user").on(t.userId)],
 );
 
-export const invitation = pgTable("invitation", {
+export const invitation = sqliteTable("invitation", {
   id: text("id").primaryKey(),
   workspaceId: text("workspace_id")
     .notNull()
@@ -158,7 +164,7 @@ export const invitation = pgTable("invitation", {
   createdAt: created(),
 });
 
-export const apiKey = pgTable("api_key", {
+export const apiKey = sqliteTable("api_key", {
   id: text("id").primaryKey(),
   workspaceId: text("workspace_id")
     .notNull()
@@ -166,14 +172,14 @@ export const apiKey = pgTable("api_key", {
   name: text("name").notNull(),
   prefix: text("prefix").notNull(),
   hash: text("hash").notNull().unique(),
-  scopes: text("scopes").array().notNull(),
+  scopes: textArray("scopes").notNull(),
   createdBy: text("created_by").references(() => user.id, { onDelete: "set null" }),
   lastUsedAt: ts("last_used_at"),
   revokedAt: ts("revoked_at"),
   createdAt: created(),
 });
 
-export const auditLog = pgTable(
+export const auditLog = sqliteTable(
   "audit_log",
   {
     id: text("id").primaryKey(),
@@ -185,7 +191,7 @@ export const auditLog = pgTable(
     action: text("action").notNull(),
     targetType: text("target_type"),
     targetId: text("target_id"),
-    data: jsonb("data").$type<Record<string, unknown>>(),
+    data: json<Record<string, unknown>>("data"),
     createdAt: created(),
   },
   (t) => [index("audit_ws_created").on(t.workspaceId, t.createdAt), index("audit_created").on(t.createdAt)],
@@ -193,23 +199,21 @@ export const auditLog = pgTable(
 
 /* ------------------------------------------------------------------ billing connection */
 
-export const billingConnection = pgTable(
+export const billingConnection = sqliteTable(
   "billing_connection",
   {
     id: text("id").primaryKey(),
     workspaceId: text("workspace_id")
       .notNull()
       .references(() => workspace.id, { onDelete: "cascade" }),
-    provider: text("provider")
-      .$type<"stripe" | "paddle" | "lemonsqueezy" | "polar" | "chargebee" | "dodo" | "paypal" | "wise">()
-      .notNull(),
+    provider: text("provider").$type<"stripe" | "paypal" | "wise">().notNull(),
     mode: text("mode").$type<"oauth" | "api_key">().notNull(),
     accountId: text("account_id"),
     /** AES-GCM encrypted secret (API key or OAuth access token). */
     secretEnc: text("secret_enc"),
     webhookSecretEnc: text("webhook_secret_enc"),
     webhookEndpointId: text("webhook_endpoint_id"),
-    livemode: boolean("livemode").notNull().default(false),
+    livemode: bool("livemode").notNull().default(false),
     lastEventAt: ts("last_event_at"),
     importedAt: ts("imported_at"),
     createdAt: created(),
@@ -218,7 +222,7 @@ export const billingConnection = pgTable(
 );
 
 /** Processed provider events, for idempotent webhook handling. */
-export const processedEvent = pgTable(
+export const processedEvent = sqliteTable(
   "processed_event",
   {
     provider: text("provider").notNull(),
@@ -240,15 +244,15 @@ export const processedEvent = pgTable(
  * carries the click id; when a referral appears for the customer the payment is booked from here.
  * Kept for two days.
  */
-export const parkedPayment = pgTable(
+export const parkedPayment = sqliteTable(
   "parked_payment",
   {
     workspaceId: text("workspace_id").notNull(),
     provider: text("provider").notNull(),
     paymentId: text("payment_id").notNull(),
     customerId: text("customer_id").notNull(),
-    event: jsonb("event").$type<Record<string, unknown>>().notNull(),
-    test: boolean("test").notNull().default(false),
+    event: json<Record<string, unknown>>("event").notNull(),
+    test: bool("test").notNull().default(false),
     createdAt: created(),
   },
   (t) => [
@@ -257,7 +261,7 @@ export const parkedPayment = pgTable(
   ],
 );
 
-export const chargeLink = pgTable(
+export const chargeLink = sqliteTable(
   "charge_link",
   {
     workspaceId: text("workspace_id").notNull(),
@@ -272,7 +276,7 @@ export const chargeLink = pgTable(
   ],
 );
 
-export const billingPrice = pgTable(
+export const billingPrice = sqliteTable(
   "billing_price",
   {
     id: text("id").primaryKey(),
@@ -285,13 +289,13 @@ export const billingPrice = pgTable(
     unitAmount: integer("unit_amount"),
     currency: text("currency").notNull(),
     interval: text("interval"),
-    active: boolean("active").notNull().default(true),
+    active: bool("active").notNull().default(true),
   },
   (t) => [uniqueIndex("billing_price_ext").on(t.workspaceId, t.externalId)],
 );
 
 /** Paying customers imported from the billing provider (used by the recruiter and analytics). */
-export const billingCustomer = pgTable(
+export const billingCustomer = sqliteTable(
   "billing_customer",
   {
     id: text("id").primaryKey(),
@@ -304,9 +308,9 @@ export const billingCustomer = pgTable(
     name: text("name"),
     lifetimeValue: integer("lifetime_value").notNull().default(0),
     currency: text("currency").notNull().default("usd"),
-    activeSubscription: boolean("active_subscription").notNull().default(false),
+    activeSubscription: bool("active_subscription").notNull().default(false),
     customerSince: ts("customer_since"),
-    metadata: jsonb("metadata").$type<Record<string, string>>(),
+    metadata: json<Record<string, string>>("metadata"),
   },
   (t) => [uniqueIndex("billing_customer_ext").on(t.workspaceId, t.externalId)],
 );
@@ -378,7 +382,7 @@ export interface ProductRate {
   value: number;
 }
 
-export const program = pgTable(
+export const program = sqliteTable(
   "program",
   {
     id: text("id").primaryKey(),
@@ -397,7 +401,7 @@ export const program = pgTable(
     /** After the first commissionMonths, keep paying this rate for life (same unit as commissionValue). null = stop. */
     commissionAfterValue: integer("commission_after_value"),
     /** Per-product rates; a payment for a listed price or product earns that rate instead of the tier or program rate. */
-    productRates: jsonb("product_rates").$type<ProductRate[]>().notNull().default([]),
+    productRates: json<ProductRate[]>("product_rates").notNull().default([]),
     cookieDays: integer("cookie_days").notNull().default(60),
     attributionModel: text("attribution_model")
       .$type<"first_click" | "last_click">()
@@ -409,31 +413,28 @@ export const program = pgTable(
       .$type<"manual" | "monthly" | "weekly">()
       .notNull()
       .default("monthly"),
-    payoutMethods: text("payout_methods")
-      .array()
-      .notNull()
-      .default(sql`ARRAY['stripe','paypal','wise']::text[]`),
+    payoutMethods: textArray("payout_methods").notNull().default(["stripe", "paypal", "wise"]),
     leadCommission: integer("lead_commission").notNull().default(0),
     referralParam: text("referral_param").notNull().default("via"),
     visibility: text("visibility").$type<"public" | "private" | "invite_only">().notNull().default("public"),
     customDomain: text("custom_domain"),
     customDomainVerifiedAt: ts("custom_domain_verified_at"),
-    brand: jsonb("brand").$type<Brand>().notNull(),
-    applicationQuestions: jsonb("application_questions").$type<ApplicationQuestion[]>().notNull().default([]),
-    autoApprove: jsonb("auto_approve").$type<AutoApproveRules>().notNull(),
-    doubleSided: jsonb("double_sided").$type<DoubleSided>().notNull(),
+    brand: json<Brand>("brand").notNull(),
+    applicationQuestions: json<ApplicationQuestion[]>("application_questions").notNull().default([]),
+    autoApprove: json<AutoApproveRules>("auto_approve").notNull(),
+    doubleSided: json<DoubleSided>("double_sided").notNull(),
     fraudHoldScore: integer("fraud_hold_score").notNull().default(70),
     /** Hold sales from signups the browser script reported until a checkout carries the click or the founder approves one. */
-    holdBrowserLeads: boolean("hold_browser_leads").notNull().default(false),
+    holdBrowserLeads: bool("hold_browser_leads").notNull().default(false),
     terms: text("terms"),
     /** Where partners' replies to program emails go; empty = the workspace owner's email. */
     replyTo: text("reply_to"),
-    designRationale: jsonb("design_rationale").$type<Record<string, string>>(),
+    designRationale: json<Record<string, string>>("design_rationale"),
     installVerifiedAt: ts("install_verified_at"),
-    autopilotEnabled: boolean("autopilot_enabled").notNull().default(true),
+    autopilotEnabled: bool("autopilot_enabled").notNull().default(true),
     autopilotMode: text("autopilot_mode").$type<"suggest" | "act">().notNull().default("suggest"),
     /** Opt-in listing in the partner marketplace (/network). */
-    listedInNetwork: boolean("listed_in_network").notNull().default(false),
+    listedInNetwork: bool("listed_in_network").notNull().default(false),
     /** Marketplace category (one of PROGRAM_CATEGORIES). */
     category: text("category").$type<ProgramCategory>(),
     /** Two-tier: a recruiter earns this share of each sub-partner commission (basis points, 0 = off). */
@@ -452,7 +453,7 @@ export const program = pgTable(
   ],
 );
 
-export const partnerGroup = pgTable(
+export const partnerGroup = sqliteTable(
   "partner_group",
   {
     id: text("id").primaryKey(),
@@ -465,11 +466,10 @@ export const partnerGroup = pgTable(
     commissionValue: integer("commission_value"),
     /** Auto promote into this tier when the partner's attributed revenue (minor units) reaches this. */
     promoteAtRevenue: integer("promote_at_revenue"),
-    isDefault: boolean("is_default").notNull().default(false),
+    isDefault: bool("is_default").notNull().default(false),
     createdAt: created(),
   },
-  // target of partner (group_id, program_id) → partner_group (id, program_id), added in SQL (0002):
-  // a partner can only be put in a tier of its own program
+  // a partner can only be put in a tier of its own program: enforced by triggers in the migration
   (t) => [uniqueIndex("partner_group_id_program").on(t.id, t.programId)],
 );
 
@@ -477,7 +477,7 @@ export const partnerGroup = pgTable(
 
 export type PartnerStatus = "pending" | "approved" | "rejected" | "paused" | "banned";
 
-export const partner = pgTable(
+export const partner = sqliteTable(
   "partner",
   {
     id: text("id").primaryKey(),
@@ -499,7 +499,7 @@ export const partner = pgTable(
     code: text("code").notNull(),
     /** The partner's id in the tool they were imported from, so that tool's customer files can point at them. */
     externalId: text("external_id"),
-    answers: jsonb("answers").$type<Record<string, string>>().notNull().default({}),
+    answers: json<Record<string, string>>("answers").notNull().default({}),
     source: text("source")
       .$type<"application" | "invite" | "recruiter" | "import" | "api">()
       .notNull()
@@ -507,11 +507,11 @@ export const partner = pgTable(
     payoutMethod: text("payout_method").$type<"stripe" | "paypal" | "wise" | "manual">(),
     paypalEmail: text("paypal_email"),
     /** The partner's email choices. Approvals and payouts always send. */
-    emailCommissions: boolean("email_commissions").notNull().default(true),
-    emailMessages: boolean("email_messages").notNull().default(true),
+    emailCommissions: bool("email_commissions").notNull().default(true),
+    emailMessages: bool("email_messages").notNull().default(true),
     wiseEmail: text("wise_email"),
     stripeAccountId: text("stripe_account_id"),
-    stripePayoutsEnabled: boolean("stripe_payouts_enabled").notNull().default(false),
+    stripePayoutsEnabled: bool("stripe_payouts_enabled").notNull().default(false),
     taxFormType: text("tax_form_type").$type<"w9" | "w8ben" | "w8bene" | "none">(),
     taxFormStatus: text("tax_form_status")
       .$type<"missing" | "submitted" | "verified">()
@@ -525,10 +525,10 @@ export const partner = pgTable(
     riskScore: integer("risk_score").notNull().default(0),
     /** Per-partner override of the commission rate (basis points, or minor units for fixed programs). */
     commissionOverride: integer("commission_override"),
-    /** Two-tier: the partner whose recruit link brought this partner in. FK (recruited_by, program_id) →
-     * partner (id, program_id) is added in SQL (0004), so a recruiter is always in the same program. */
-    recruitedBy: text("recruited_by"),
-    vatValid: boolean("vat_valid"),
+    /** Two-tier: the partner whose recruit link brought this partner in. Triggers in the migration keep a
+     * recruiter in the same program. */
+    recruitedBy: text("recruited_by").references((): AnySQLiteColumn => partner.id, { onDelete: "set null" }),
+    vatValid: bool("vat_valid"),
     vatCheckedAt: ts("vat_checked_at"),
     signupIpHash: text("signup_ip_hash"),
     notes: text("notes"),
@@ -551,7 +551,7 @@ export const partner = pgTable(
   ],
 );
 
-export const link = pgTable(
+export const link = sqliteTable(
   "link",
   {
     id: text("id").primaryKey(),
@@ -571,7 +571,7 @@ export const link = pgTable(
   (t) => [index("link_partner").on(t.partnerId), uniqueIndex("link_program_key").on(t.programId, t.key)],
 );
 
-export const promoCode = pgTable(
+export const promoCode = sqliteTable(
   "promo_code",
   {
     id: text("id").primaryKey(),
@@ -593,7 +593,7 @@ export const promoCode = pgTable(
 
 /* ------------------------------------------------------------------ tracking */
 
-export const click = pgTable(
+export const click = sqliteTable(
   "click",
   {
     id: text("id").primaryKey(),
@@ -611,11 +611,10 @@ export const click = pgTable(
     landingUrl: text("landing_url"),
     country: text("country"),
     subId: text("sub_id"),
-    utm: jsonb("utm").$type<Record<string, string>>(),
-    isBot: boolean("is_bot").notNull().default(false),
+    utm: json<Record<string, string>>("utm"),
+    isBot: bool("is_bot").notNull().default(false),
     createdAt: created(),
   },
-  // the program/partner indexes also INCLUDE (is_bot[, partner_id]) in SQL so counts are index-only scans
   (t) => [
     index("click_program_created_cov").on(t.programId, t.createdAt),
     index("click_partner_created_cov").on(t.partnerId, t.createdAt),
@@ -624,8 +623,8 @@ export const click = pgTable(
   ],
 );
 
-/** Daily click counts per partner, kept exact by statement triggers on `click` (migration 0002). */
-export const clickDaily = pgTable(
+/** Daily click counts per partner, kept exact by row triggers on `click` (migration 0000). */
+export const clickDaily = sqliteTable(
   "click_daily",
   {
     programId: text("program_id")
@@ -635,7 +634,7 @@ export const clickDaily = pgTable(
       .notNull()
       .references(() => partner.id, { onDelete: "cascade" }),
     /** UTC day */
-    day: date("day", { mode: "string" }).notNull(),
+    day: text("day").notNull(),
     /** human clicks (is_bot = false) */
     clicks: integer("clicks").notNull().default(0),
     bots: integer("bots").notNull().default(0),
@@ -648,7 +647,7 @@ export const clickDaily = pgTable(
 
 export type ReferralStatus = "lead" | "trialing" | "active" | "canceled" | "refunded";
 
-export const referral = pgTable(
+export const referral = sqliteTable(
   "referral",
   {
     id: text("id").primaryKey(),
@@ -670,7 +669,7 @@ export const referral = pgTable(
       .default("link"),
     status: text("status").$type<ReferralStatus>().notNull().default("lead"),
     /** Reported by the browser script and not yet confirmed by a checkout carrying its click: sales are held. */
-    browserLead: boolean("browser_lead").notNull().default(false),
+    browserLead: bool("browser_lead").notNull().default(false),
     /** When a checkout or the founder confirmed a browser-reported signup; it is never flagged again. */
     browserConfirmedAt: ts("browser_confirmed_at"),
     ipHash: text("ip_hash"),
@@ -678,14 +677,13 @@ export const referral = pgTable(
     revenue: integer("revenue").notNull().default(0),
     paidInvoices: integer("paid_invoices").notNull().default(0),
     /** Created from Stripe test-mode (or other sandbox) events. */
-    test: boolean("test").notNull().default(false),
+    test: bool("test").notNull().default(false),
     convertedAt: ts("converted_at"),
     canceledAt: ts("canceled_at"),
     createdAt: created(),
   },
   (t) => [
     index("referral_program_created").on(t.programId, t.createdAt),
-    // INCLUDE (revenue) in SQL: per-partner lifetime totals are index-only
     index("referral_partner_converted").on(t.partnerId, t.convertedAt),
     uniqueIndex("referral_program_customer").on(t.programId, t.externalCustomerId),
     index("referral_program_converted").on(t.programId, t.convertedAt).where(sql`converted_at is not null`),
@@ -699,7 +697,7 @@ export const referral = pgTable(
 
 export type CommissionStatus = "pending" | "approved" | "held" | "paid" | "reversed";
 
-export const commission = pgTable(
+export const commission = sqliteTable(
   "commission",
   {
     id: text("id").primaryKey(),
@@ -725,7 +723,7 @@ export const commission = pgTable(
      * Minor units of this row's currency × fxRate = minor units of the program's currency, for the founder's
      * reports. 1 when they match; from the provider's own figures or the ECB rate otherwise; null until known.
      */
-    fxRate: doublePrecision("fx_rate"),
+    fxRate: real("fx_rate"),
     /**
      * A fixed commission on a sale paid in another currency: what the customer was charged, in their own
      * currency. The row itself is in the program's currency, so refunds take their ratio from this.
@@ -738,14 +736,12 @@ export const commission = pgTable(
     payoutId: text("payout_id"),
     externalChargeId: text("external_charge_id"),
     description: text("description"),
-    test: boolean("test").notNull().default(false),
+    test: bool("test").notNull().default(false),
     createdAt: created(),
     updatedAt: updated(),
   },
-  // the created/status indexes also INCLUDE the money columns in SQL so dashboard sums are index-only
   (t) => [
-    // text_pattern_ops so `source_key like 'refund:<id>:%'` uses the index under any collation
-    uniqueIndex("commission_program_source_key").on(t.programId, t.sourceKey.op("text_pattern_ops")),
+    uniqueIndex("commission_program_source_key").on(t.programId, t.sourceKey),
     index("commission_program_created_cov").on(t.programId, t.createdAt),
     index("commission_ws_created").on(t.workspaceId, t.createdAt),
     index("commission_partner_created").on(t.partnerId, t.createdAt),
@@ -761,7 +757,7 @@ export const commission = pgTable(
 
 export type PayoutStatus = "awaiting_approval" | "processing" | "paid" | "failed" | "canceled";
 
-export const payout = pgTable(
+export const payout = sqliteTable(
   "payout",
   {
     id: text("id").primaryKey(),
@@ -788,11 +784,10 @@ export const payout = pgTable(
     periodEnd: ts("period_end"),
     invoiceNumber: text("invoice_number"),
     /** Pays test-mode commissions only. Always manual, so no money moves. */
-    test: boolean("test").notNull().default(false),
+    test: bool("test").notNull().default(false),
     createdAt: created(),
   },
   (t) => [
-    // INCLUDE (amount) in SQL
     index("payout_program_status_paid").on(t.programId, t.status, t.paidAt),
     index("payout_partner").on(t.partnerId),
   ],
@@ -816,14 +811,14 @@ export interface CampaignRule {
   groupIds?: string[];
 }
 
-export const campaign = pgTable("campaign", {
+export const campaign = sqliteTable("campaign", {
   id: text("id").primaryKey(),
   programId: text("program_id")
     .notNull()
     .references(() => program.id, { onDelete: "cascade" }),
   name: text("name").notNull(),
   description: text("description"),
-  rule: jsonb("rule").$type<CampaignRule>().notNull(),
+  rule: json<CampaignRule>("rule").notNull(),
   status: text("status").$type<"draft" | "active" | "ended">().notNull().default("draft"),
   startsAt: ts("starts_at").notNull(),
   endsAt: ts("ends_at"),
@@ -832,7 +827,7 @@ export const campaign = pgTable("campaign", {
   createdAt: created(),
 });
 
-export const bountySubmission = pgTable("bounty_submission", {
+export const bountySubmission = sqliteTable("bounty_submission", {
   id: text("id").primaryKey(),
   campaignId: text("campaign_id")
     .notNull()
@@ -847,7 +842,7 @@ export const bountySubmission = pgTable("bounty_submission", {
 });
 
 /** Every AI or automation action, with what it changed and how to undo it. */
-export const agentAction = pgTable(
+export const agentAction = sqliteTable(
   "agent_action",
   {
     id: text("id").primaryKey(),
@@ -866,8 +861,8 @@ export const agentAction = pgTable(
       .default("suggested"),
     targetType: text("target_type"),
     targetId: text("target_id"),
-    payload: jsonb("payload").$type<Record<string, unknown>>().notNull().default({}),
-    undo: jsonb("undo").$type<Record<string, unknown>>(),
+    payload: json<Record<string, unknown>>("payload").notNull().default({}),
+    undo: json<Record<string, unknown>>("undo"),
     impact: integer("impact"),
     runId: text("run_id"),
     appliedAt: ts("applied_at"),
@@ -879,7 +874,7 @@ export const agentAction = pgTable(
   ],
 );
 
-export const prospect = pgTable(
+export const prospect = sqliteTable(
   "prospect",
   {
     id: text("id").primaryKey(),
@@ -905,7 +900,7 @@ export const prospect = pgTable(
   (t) => [uniqueIndex("prospect_program_email").on(t.programId, t.email)],
 );
 
-export const contentAsset = pgTable("content_asset", {
+export const contentAsset = sqliteTable("content_asset", {
   id: text("id").primaryKey(),
   programId: text("program_id")
     .notNull()
@@ -913,13 +908,13 @@ export const contentAsset = pgTable("content_asset", {
   kind: text("kind").$type<"swipe" | "social" | "email" | "comparison" | "banner">().notNull(),
   title: text("title").notNull(),
   body: text("body").notNull(),
-  meta: jsonb("meta").$type<Record<string, unknown>>(),
+  meta: json<Record<string, unknown>>("meta"),
   generatedBy: text("generated_by").$type<"ai" | "template" | "user">().notNull().default("template"),
   sourceHash: text("source_hash"),
   createdAt: created(),
 });
 
-export const resource = pgTable("resource", {
+export const resource = sqliteTable("resource", {
   id: text("id").primaryKey(),
   programId: text("program_id")
     .notNull()
@@ -930,11 +925,13 @@ export const resource = pgTable("resource", {
   /** Uploaded file, served at /api/resources/<id>; null for plain links. */
   fileName: text("file_name"),
   fileType: text("file_type"),
-  fileData: bytea("file_data"),
+  /** Object key in the R2 bucket (binding FILES, Standard storage class). */
+  fileKey: text("file_key"),
+  fileSize: integer("file_size"),
   createdAt: created(),
 });
 
-export const message = pgTable(
+export const message = sqliteTable(
   "message",
   {
     id: text("id").primaryKey(),
@@ -943,7 +940,7 @@ export const message = pgTable(
       .references(() => program.id, { onDelete: "cascade" }),
     /** Null partnerId = announcement to all partners. */
     partnerId: text("partner_id").references(() => partner.id, { onDelete: "cascade" }),
-    fromPartner: boolean("from_partner").notNull().default(false),
+    fromPartner: bool("from_partner").notNull().default(false),
     authorId: text("author_id"),
     subject: text("subject"),
     body: text("body").notNull(),
@@ -953,7 +950,7 @@ export const message = pgTable(
   (t) => [index("message_program_partner").on(t.programId, t.partnerId, t.createdAt)],
 );
 
-export const fraudFlag = pgTable(
+export const fraudFlag = sqliteTable(
   "fraud_flag",
   {
     id: text("id").primaryKey(),
@@ -978,7 +975,7 @@ export const fraudFlag = pgTable(
 
 /* ------------------------------------------------------------------ platform */
 
-export const webhookEndpoint = pgTable("webhook_endpoint", {
+export const webhookEndpoint = sqliteTable("webhook_endpoint", {
   id: text("id").primaryKey(),
   workspaceId: text("workspace_id")
     .notNull()
@@ -986,12 +983,12 @@ export const webhookEndpoint = pgTable("webhook_endpoint", {
   url: text("url").notNull(),
   kind: text("kind").$type<"webhook" | "slack" | "discord">().notNull().default("webhook"),
   secret: text("secret").notNull(),
-  events: text("events").array().notNull(),
-  enabled: boolean("enabled").notNull().default(true),
+  events: textArray("events").notNull(),
+  enabled: bool("enabled").notNull().default(true),
   createdAt: created(),
 });
 
-export const webhookDelivery = pgTable(
+export const webhookDelivery = sqliteTable(
   "webhook_delivery",
   {
     id: text("id").primaryKey(),
@@ -999,7 +996,7 @@ export const webhookDelivery = pgTable(
       .notNull()
       .references(() => webhookEndpoint.id, { onDelete: "cascade" }),
     event: text("event").notNull(),
-    payload: jsonb("payload").$type<Record<string, unknown>>().notNull(),
+    payload: json<Record<string, unknown>>("payload").notNull(),
     status: text("status").$type<"pending" | "succeeded" | "failed">().notNull().default("pending"),
     attempts: integer("attempts").notNull().default(0),
     responseStatus: integer("response_status"),
@@ -1012,7 +1009,7 @@ export const webhookDelivery = pgTable(
   ],
 );
 
-export const reportSubscription = pgTable("report_subscription", {
+export const reportSubscription = sqliteTable("report_subscription", {
   id: text("id").primaryKey(),
   programId: text("program_id")
     .notNull()
@@ -1023,7 +1020,7 @@ export const reportSubscription = pgTable("report_subscription", {
   createdAt: created(),
 });
 
-export const savedView = pgTable("saved_view", {
+export const savedView = sqliteTable("saved_view", {
   id: text("id").primaryKey(),
   programId: text("program_id")
     .notNull()
@@ -1037,14 +1034,14 @@ export const savedView = pgTable("saved_view", {
   createdAt: created(),
 });
 
-/** Postgres-backed job queue (SELECT ... FOR UPDATE SKIP LOCKED). */
-export const job = pgTable(
+/** D1-backed job queue: a job is claimed by one atomic UPDATE ... RETURNING (SQLite has one writer). */
+export const job = sqliteTable(
   "job",
   {
     id: text("id").primaryKey(),
     name: text("name").notNull(),
-    payload: jsonb("payload").$type<Record<string, unknown>>().notNull().default({}),
-    runAt: ts("run_at").notNull().defaultNow(),
+    payload: json<Record<string, unknown>>("payload").notNull().default({}),
+    runAt: ts("run_at").notNull().default(NOW_MS),
     attempts: integer("attempts").notNull().default(0),
     maxAttempts: integer("max_attempts").notNull().default(8),
     lockedAt: ts("locked_at"),
@@ -1062,8 +1059,8 @@ export const job = pgTable(
   ],
 );
 
-/** Shared fixed-window rate limit counters (UNLOGGED in SQL: losing them on a crash is fine). Keys are hashed. */
-export const rateLimit = pgTable(
+/** Shared fixed-window rate limit counters. Keys are hashed. */
+export const rateLimit = sqliteTable(
   "rate_limit",
   {
     key: text("key").primaryKey(),
@@ -1073,14 +1070,14 @@ export const rateLimit = pgTable(
   (t) => [index("rate_limit_reset").on(t.resetAt)],
 );
 
-export const kvStore = pgTable("kv", {
+export const kvStore = sqliteTable("kv", {
   key: text("key").primaryKey(),
-  value: jsonb("value").$type<Record<string, unknown>>().notNull(),
+  value: json<Record<string, unknown>>("value").notNull(),
   updatedAt: updated(),
 });
 
 /** Outgoing events, kept for the API/CLI event stream (`openpromoter listen`). */
-export const eventLog = pgTable(
+export const eventLog = sqliteTable(
   "event_log",
   {
     id: text("id").primaryKey(),
@@ -1088,7 +1085,7 @@ export const eventLog = pgTable(
       .notNull()
       .references(() => workspace.id, { onDelete: "cascade" }),
     type: text("type").notNull(),
-    data: jsonb("data").$type<Record<string, unknown>>().notNull(),
+    data: json<Record<string, unknown>>("data").notNull(),
     createdAt: created(),
   },
   (t) => [index("event_log_ws").on(t.workspaceId, t.id)],
@@ -1099,7 +1096,7 @@ export const eventLog = pgTable(
  * mail provider reported back (Amazon SES delivery, bounce and complaint notices). Bodies are never stored,
  * since sign-in and reset emails carry live links. Kept 30 days (pruneJobs).
  */
-export const emailLog = pgTable(
+export const emailLog = sqliteTable(
   "email_log",
   {
     id: text("id").primaryKey(),
@@ -1117,8 +1114,8 @@ export const emailLog = pgTable(
      * in the app's email.ts). Never the email as sent: nobody can sign in or reset a password from it.
      */
     preview: text("preview"),
-    createdAt: ts("created_at").notNull().defaultNow(),
-    updatedAt: ts("updated_at").notNull().defaultNow(),
+    createdAt: ts("created_at").notNull().default(NOW_MS),
+    updatedAt: ts("updated_at").notNull().default(NOW_MS),
   },
   (t) => [
     index("email_log_created").on(t.createdAt),

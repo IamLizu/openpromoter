@@ -5,7 +5,7 @@ import { formatMoney, formatPercent } from "@/lib/money";
 import { delta, idlePartners, overview, pendingApplications, previous, topPartners } from "../analytics";
 import { type Actor, audit } from "../audit";
 import { type CampaignDraft, createCampaign } from "../campaigns";
-import { db } from "../db";
+import { db, inList } from "../db";
 import { enqueue } from "../jobs";
 import { payableBalances } from "../ledger";
 import { sendMessage, setPartnerStatus } from "../partners";
@@ -319,7 +319,7 @@ export async function undoAction(programId: string, actionId: string, actor: Act
   switch (a.kind as ActionKind) {
     case "message_idle":
       // emails that already went out can't be recalled; the portal messages are removed
-      if (u.messageIds?.length) await db().delete(message).where(inArray(message.id, u.messageIds));
+      if (u.messageIds?.length) await db().delete(message).where(inList(message.id, u.messageIds));
       break;
     case "promote_tier":
       await db().update(partner).set({ groupId: u.groupId }).where(eq(partner.id, u.partnerId));
@@ -330,10 +330,10 @@ export async function undoAction(programId: string, actionId: string, actor: Act
         await db()
           .update(commission)
           .set({
-            status: sql`case when ${commission.holdUntil} is null or ${commission.holdUntil} <= now() then 'approved' else 'pending' end`,
+            status: sql`case when ${commission.holdUntil} is null or ${commission.holdUntil} <= ${Date.now()} then 'approved' else 'pending' end`,
             heldReason: null,
           })
-          .where(and(inArray(commission.id, u.heldIds), eq(commission.status, "held")));
+          .where(and(inList(commission.id, u.heldIds), eq(commission.status, "held")));
       }
       break;
     case "propose_campaign":

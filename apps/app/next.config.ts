@@ -1,3 +1,4 @@
+import { initOpenNextCloudflareForDev } from "@opennextjs/cloudflare";
 import type { NextConfig } from "next";
 
 /**
@@ -77,12 +78,10 @@ export function securityHeaders(opts: { appUrl: string; dev: boolean }) {
 }
 
 const config: NextConfig = {
-  output: "standalone",
   outputFileTracingRoot: new URL("../../", import.meta.url).pathname,
   transpilePackages: ["@openpromoter/ui", "@openpromoter/emails", "@openpromoter/db", "openpromoter-mcp"],
   poweredByHeader: false,
   devIndicators: false,
-  serverExternalPackages: ["@electric-sql/pglite"],
   // founders upload creatives (up to 10 MB each) through a server action
   experimental: { serverActions: { bodySizeLimit: "11mb" } },
   // Cache-Control for /op.js and /embed.js is set by their route handlers (ETag + versioned URLs)
@@ -95,3 +94,6 @@ const config: NextConfig = {
 };
 
 export default config;
+
+// `next dev` gets the D1 and R2 bindings from wrangler.jsonc (local Miniflare state in .wrangler/)
+if (process.env.NODE_ENV === "development") initOpenNextCloudflareForDev();

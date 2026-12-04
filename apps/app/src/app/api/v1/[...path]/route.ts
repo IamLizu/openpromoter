@@ -28,19 +28,22 @@ async function handle(req: Request, { params }: { params: Promise<{ path: string
         { status: 400 },
       );
     const message = err instanceof Error ? err.message : "Internal error";
-    if (/not found/i.test(message))
-      return Response.json({ error: { code: "not_found", message } }, { status: 404 });
-    // a unique key someone already used, e.g. a link key
-    if (
-      (err as { code?: string }).code === "23505" ||
-      (err as { cause?: { code?: string } }).cause?.code === "23505"
-    )
+    const cause = (err as { cause?: { message?: unknown } }).cause;
+    const causeMessage = typeof cause?.message === "string" ? cause.message : "";
+    // a unique key someone already used, e.g. a link key (D1/SQLite: SQLITE_CONSTRAINT "UNIQUE constraint failed")
+    if (/UNIQUE constraint failed/i.test(message) || /UNIQUE constraint failed/i.test(causeMessage))
       return Response.json(
         { error: { code: "conflict", message: "That value is already taken" } },
         { status: 409 },
       );
-    if (/must point|already|isn't|can't|cannot/i.test(message))
-      return Response.json({ error: { code: "invalid_request", message } }, { status: 400 });
+    // database and driver errors never reach the client: their text names tables, columns and SQL
+    const dbError = /^Failed query|D1_|SQLITE|no such |constraint failed|too many SQL variables/i;
+    if (!dbError.test(message) && !dbError.test(causeMessage)) {
+      if (/not found/i.test(message))
+        return Response.json({ error: { code: "not_found", message } }, { status: 404 });
+      if (/must point|already|isn't|can't|cannot/i.test(message))
+        return Response.json({ error: { code: "invalid_request", message } }, { status: 400 });
+    }
     console.error(`[api] ${req.method} /${path.join("/")}: ${message}`);
     return Response.json({ error: { code: "internal", message: "Internal error" } }, { status: 500 });
   }
