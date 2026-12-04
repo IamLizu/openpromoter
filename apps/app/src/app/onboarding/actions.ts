@@ -6,7 +6,7 @@ import { z } from "zod";
 import type { ProgramDesign } from "@/server/ai/designer";
 import { actionCtx, currentUser, safe, userPrograms } from "@/server/context";
 import { db } from "@/server/db";
-import { applyDesign, createProgramFromUrl, proposeDesign, workspaceCreators } from "@/server/setup";
+import { applyDesign, createProgramFromUrl, isListedCreator, proposeDesign } from "@/server/setup";
 import { connectStripeKey, importStripe } from "@/server/stripe-service";
 
 export async function createProgramAction(input: { websiteUrl: string; name?: string }) {
@@ -30,7 +30,7 @@ export async function createProgramAction(input: { websiteUrl: string; name?: st
     // a listed owner proves the address with a password reset: it reaches the inbox, sets the password and
     // signs out every other session, so an account someone else registered under it is taken back. Read
     // from the table: the session cookie can lag behind the reset for a minute.
-    if (workspaceCreators().includes(u.email.toLowerCase())) {
+    if (isListedCreator(u.email)) {
       const [me] = await db().select({ proven: user.addressProvenAt }).from(user).where(eq(user.id, u.id));
       if (!me?.proven)
         throw new Error(

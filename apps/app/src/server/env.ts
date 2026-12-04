@@ -41,7 +41,7 @@ const schema = z.object({
   /** Cloudflare Turnstile on sign-up, sign-in, password reset and partner applications (read in captcha.ts). */
   TURNSTILE_SITE_KEY: z.string().optional(),
   TURNSTILE_SECRET_KEY: z.string().optional(),
-  /** Comma-separated emails allowed to create workspaces. Unset: anyone who signs up can. */
+  /** Comma-separated emails or @domains (e.g. "@example.com") allowed to create workspaces. Unset: anyone who signs up can. */
   WORKSPACE_CREATORS: z.string().optional(),
 });
 

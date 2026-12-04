@@ -19,7 +19,7 @@ async function uniqueSlug(table: typeof program | typeof workspace, base: string
   return `${slug}-${createCode(6)}`;
 }
 
-/** WORKSPACE_CREATORS, lower-cased; empty means anyone who signs up may create a workspace. */
+/** WORKSPACE_CREATORS (addresses or @domains), lower-cased; empty means anyone who signs up may create a workspace. */
 export const workspaceCreators = () =>
   (process.env.WORKSPACE_CREATORS ?? "")
     .split(",")
@@ -32,8 +32,15 @@ export const workspaceCreators = () =>
  * sent to an address they registered first, so emailVerified alone doesn't prove the owner.
  */
 export function canCreateWorkspace(email: string, addressProven: boolean): boolean {
-  const allowed = workspaceCreators();
-  return allowed.length === 0 || (addressProven && allowed.includes(email.trim().toLowerCase()));
+  return workspaceCreators().length === 0 || (addressProven && isListedCreator(email));
+}
+
+/** Whether an email is on WORKSPACE_CREATORS: an exact address, or "@example.com" for every address at that domain. */
+export function isListedCreator(email: string): boolean {
+  const e = email.trim().toLowerCase();
+  return workspaceCreators().some((c) =>
+    c.startsWith("@") ? e.endsWith(c) && e.indexOf("@") === e.length - c.length : e === c,
+  );
 }
 
 /** Step 1: one URL in, a branded workspace + program out. */

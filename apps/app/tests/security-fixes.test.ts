@@ -78,6 +78,15 @@ describe("workspace creation allowlist", () => {
     // someone who registered the listed address without owning it never verified it
     expect(canCreateWorkspace("owner@acme.test", false)).toBe(false);
   });
+
+  it("an @domain entry admits every proven address at exactly that domain", () => {
+    process.env.WORKSPACE_CREATORS = "@Acme.test, solo@x.test";
+    expect(canCreateWorkspace("Anna@acme.test", true)).toBe(true);
+    expect(canCreateWorkspace("solo@x.test", true)).toBe(true);
+    expect(canCreateWorkspace("anna@acme.test", false)).toBe(false);
+    for (const e of ["anna@evilacme.test", "anna@sub.acme.test", "anna@acme.test.evil", "a@b@acme.test"])
+      expect(canCreateWorkspace(e, true), e).toBe(false);
+  });
 });
 
 let n = 0;
